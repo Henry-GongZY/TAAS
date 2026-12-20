@@ -16,9 +16,9 @@ const (
 	BUFFER
 )
 
-// getFileMD5 computes the MD5 hash of data based on the specified mode.
+// GetFileMD5 computes the MD5 hash of data based on the specified mode.
 // The data parameter can be a file path (string) or a byte slice ([]byte).
-func getFileMD5(data interface{}, mode int) (string, error) {
+func GetFileMD5(data interface{}, mode int) (string, error) {
 	var reader io.Reader
 
 	switch mode {

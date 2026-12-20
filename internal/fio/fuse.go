@@ -3,138 +3,118 @@ package fio
 import (
 	"context"
 	"fmt"
-	go_fuse "github.com/hanwen/go-fuse/v2/fuse"
-	"github.com/hanwen/go-fuse/v2/fuse/nodefs"
-	"github.com/hanwen/go-fuse/v2/fuse/pathfs"
-	"path/filepath"
-	"sync"
 	"syscall"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-// MyFS is our FUSE filesystem implementation.
-// It wraps a DirTree structure and exposes it to the kernel.
-type MyFS struct {
-	pathfs.FileSystem
-	mu sync.Mutex // Mutex for concurrent access
-	dt *DirTree
+// Node is a FUSE inode backed by a FileInfo entry of the DirTree.
+// It currently exposes a read-only view of the tree.
+type Node struct {
+	fs.Inode
+	info *FileInfo
 }
 
-// GetAttr is used by the kernel to get file/directory attributes.
-func (fs *MyFS) GetAttr(ctx context.Context, name string, out *go_fuse.Attr) syscall.Errno {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+var (
+	_ fs.NodeGetattrer = (*Node)(nil)
+	_ fs.NodeLookuper  = (*Node)(nil)
+	_ fs.NodeReaddirer = (*Node)(nil)
+	_ fs.NodeOpener    = (*Node)(nil)
+	_ fs.NodeReader    = (*Node)(nil)
+)
 
-	node := fs.findNode(name)
-	if node == nil {
-		return syscall.ENOENT
-	}
+// NewRoot returns the root inode for the given directory tree.
+func NewRoot(dt *DirTree) *Node {
+	return &Node{info: &dt.Root}
+}
 
-	out.Mode = syscall.S_IFREG
-	if node.IsDir {
-		out.Mode = syscall.S_IFDIR
+func modeOf(info *FileInfo) uint32 {
+	if info.IsDir {
+		return syscall.S_IFDIR | 0755
 	}
-	out.Size = uint64(node.Size)
-	out.Mtime = uint64(node.ModTime.Unix())
-	out.Ctime = uint64(node.ModTime.Unix())
+	return syscall.S_IFREG | 0644
+}
+
+func fillAttr(info *FileInfo, out *fuse.Attr) {
+	out.Mode = modeOf(info)
+	out.Size = uint64(info.Size)
 	out.Nlink = 1
-
-	return syscall.Errno(0)
+	out.SetTimes(&info.ModTime, &info.ModTime, &info.ModTime)
 }
 
-// OpenDir is called by the kernel when a directory is opened.
-func (fs *MyFS) OpenDir(ctx context.Context, name string) ([]go_fuse.DirEntry, syscall.Errno) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
+// Getattr returns attributes of the node.
+func (n *Node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	fillAttr(n.info, &out.Attr)
+	return fs.OK
+}
 
-	node := fs.findNode(name)
-	if node == nil {
-		return nil, syscall.ENOENT
-	}
-
-	if !node.IsDir {
+// Lookup finds a child by name.
+func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	if !n.info.IsDir {
 		return nil, syscall.ENOTDIR
 	}
-
-	entries := make([]go_fuse.DirEntry, 0, len(node.Children))
-	for _, child := range node.Children {
-		mode := uint32(syscall.S_IFREG)
-		if child.IsDir {
-			mode = syscall.S_IFDIR
-		}
-		entries = append(entries, go_fuse.DirEntry{
-			Name: child.Name,
-			Mode: mode,
-		})
-	}
-
-	return entries, syscall.Errno(0)
-}
-
-// MyFile implements the nodefs.File interface for our FUSE filesystem.
-type MyFile struct {
-	data []byte
-	nodefs.File
-}
-
-// Read implements the Read interface for our file.
-func (f *MyFile) Read(dest []byte, off int64) (go_fuse.ReadResult, go_fuse.Status) {
-	end := int64(len(f.data))
-	if off >= end {
-		return nil, go_fuse.OK
-	}
-
-	count := copy(dest, f.data[off:])
-	return go_fuse.ReadResultData(dest[:count]), go_fuse.OK
-}
-
-// Open is called by the kernel when a file is opened.
-func (fs *MyFS) Open(ctx context.Context, name string, flags uint32) (nodefs.File, syscall.Errno) {
-	fs.mu.Lock()
-	defer fs.mu.Unlock()
-
-	node := fs.findNode(name)
-	if node == nil {
-		return nil, syscall.ENOENT
-	}
-
-	if node.IsDir {
-		return nil, syscall.EISDIR
-	}
-
-	// This is a read-only file system, so we can return a simple file with its content.
-	// For this example, we will just return a placeholder content for files.
-	// You could load content from an external source or provide it in the FileInfo struct.
-	content := []byte(fmt.Sprintf("This is the content of %s\n", node.Name))
-
-	// Use our custom MyFile type instead of nodefs.NewFile
-	file := &MyFile{
-		data: content,
-		File: nodefs.NewDefaultFile(),
-	}
-
-	return file, syscall.Errno(0)
-}
-
-// findNode recursively searches for a node by its path.
-func (fs *MyFS) findNode(path string) *FileInfo {
-	if path == "" || path == "." {
-		return &fs.dt.Root
-	}
-	parts := filepath.SplitList(path)
-	currentNode := &fs.dt.Root
-
-	for _, part := range parts {
-		found := false
-		for _, child := range currentNode.Children {
-			if child.Name == part {
-				currentNode = &child
-				found = true
-				break
-			}
-		}
-		if !found {
-			return nil
+	for i := range n.info.Children {
+		child := &n.info.Children[i] // point at the real element, not a loop copy
+		if child.Name == name {
+			fillAttr(child, &out.Attr)
+			ch := n.NewInode(ctx, &Node{info: child}, fs.StableAttr{Mode: modeOf(child) & syscall.S_IFMT})
+			return ch, fs.OK
 		}
 	}
-	return currentNode
+	return nil, syscall.ENOENT
+}
+
+// Readdir lists the children of a directory.
+func (n *Node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	if !n.info.IsDir {
+		return nil, syscall.ENOTDIR
+	}
+	entries := make([]fuse.DirEntry, 0, len(n.info.Children))
+	for i := range n.info.Children {
+		c := &n.info.Children[i]
+		entries = append(entries, fuse.DirEntry{Name: c.Name, Mode: modeOf(c) & syscall.S_IFMT})
+	}
+	return fs.NewListDirStream(entries), fs.OK
+}
+
+// Open opens a file for reading (read-only for now).
+func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	if n.info.IsDir {
+		return nil, 0, syscall.EISDIR
+	}
+	if flags&(syscall.O_WRONLY|syscall.O_RDWR) != 0 {
+		return nil, 0, syscall.EROFS
+	}
+	return nil, fuse.FOPEN_DIRECT_IO, fs.OK
+}
+
+// Read returns file content.
+// TODO: replace the placeholder with chunk download via FileController.
+func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	data := []byte(fmt.Sprintf("This is the content of %s\n", n.info.Name))
+	if off >= int64(len(data)) {
+		return fuse.ReadResultData(nil), fs.OK
+	}
+	end := off + int64(len(dest))
+	if end > int64(len(data)) {
+		end = int64(len(data))
+	}
+	return fuse.ReadResultData(data[off:end]), fs.OK
+}
+
+// Mount mounts the tree at mountPoint and blocks until it is unmounted.
+func Mount(mountPoint string, dt *DirTree, debug bool) error {
+	server, err := fs.Mount(mountPoint, NewRoot(dt), &fs.Options{
+		MountOptions: fuse.MountOptions{
+			FsName: "taas",
+			Name:   "taas",
+			Debug:  debug,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("mount failed: %w", err)
+	}
+	server.Wait()
+	return nil
 }

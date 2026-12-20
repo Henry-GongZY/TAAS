@@ -24,16 +24,16 @@ type FileConfig struct {
 // FileController Manage upload and download.
 type FileController struct {
 	config        *FileConfig
-	remoteStorage *storage.RemoteStorage
+	remoteStorage storage.RemoteStorage
 	fileDB        map[string]*FileInfo
 }
 
-func NewFileController(size int64, storage *storage.RemoteStorage) *FileController {
+func NewFileController(size int64, store storage.RemoteStorage) *FileController {
 	return &FileController{
 		config: &FileConfig{
 			MaxChunkSize: size,
 		},
-		remoteStorage: storage,
+		remoteStorage: store,
 		fileDB:        make(map[string]*FileInfo),
 	}
 }
