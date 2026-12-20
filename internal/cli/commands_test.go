@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -167,7 +168,7 @@ func TestKeygen(t *testing.T) {
 	if err != nil || !strings.Contains(out, "BACK IT UP") {
 		t.Fatalf("keygen: %q %v", out, err)
 	}
-	if st, err := os.Stat(kp); err != nil || st.Mode().Perm() != 0600 {
+	if st, err := os.Stat(kp); err != nil || (runtime.GOOS != "windows" && st.Mode().Perm() != 0600) {
 		t.Fatalf("key file: %v %v", st, err)
 	}
 	before, _ := os.ReadFile(kp)

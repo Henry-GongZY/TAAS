@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
 
@@ -18,8 +19,10 @@ func TestIndexPersistence(t *testing.T) {
 	if err := c.SaveIndex(idx); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := os.Stat(idx); st.Mode().Perm() != 0600 {
-		t.Fatalf("index mode = %o", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if st, _ := os.Stat(idx); st.Mode().Perm() != 0600 {
+			t.Fatalf("index mode = %o", st.Mode().Perm())
+		}
 	}
 	// a fresh controller sharing the same remote store can read the file back
 	c2 := NewFileController(4, st)
