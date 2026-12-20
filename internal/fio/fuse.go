@@ -2,7 +2,9 @@ package fio
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"io"
 	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -14,6 +16,7 @@ import (
 type Node struct {
 	fs.Inode
 	info *FileInfo
+	ctrl *FileController
 }
 
 var (
@@ -25,8 +28,9 @@ var (
 )
 
 // NewRoot returns the root inode for the given directory tree.
-func NewRoot(dt *DirTree) *Node {
-	return &Node{info: &dt.Root}
+// ctrl is used to fetch file content from remote storage.
+func NewRoot(dt *DirTree, ctrl *FileController) *Node {
+	return &Node{info: &dt.Root, ctrl: ctrl}
 }
 
 func modeOf(info *FileInfo) uint32 {
@@ -58,7 +62,7 @@ func (n *Node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 		child := &n.info.Children[i] // point at the real element, not a loop copy
 		if child.Name == name {
 			fillAttr(child, &out.Attr)
-			ch := n.NewInode(ctx, &Node{info: child}, fs.StableAttr{Mode: modeOf(child) & syscall.S_IFMT})
+			ch := n.NewInode(ctx, &Node{info: child, ctrl: n.ctrl}, fs.StableAttr{Mode: modeOf(child) & syscall.S_IFMT})
 			return ch, fs.OK
 		}
 	}
@@ -89,23 +93,27 @@ func (n *Node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	return nil, fuse.FOPEN_DIRECT_IO, fs.OK
 }
 
-// Read returns file content.
-// TODO: replace the placeholder with chunk download via FileController.
+// Read returns file content by fetching the overlapping chunks via the controller.
 func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	data := []byte(fmt.Sprintf("This is the content of %s\n", n.info.Name))
-	if off >= int64(len(data)) {
+	if n.info.IsDir {
+		return nil, syscall.EISDIR
+	}
+	if off >= n.info.Size || len(dest) == 0 {
 		return fuse.ReadResultData(nil), fs.OK
 	}
-	end := off + int64(len(dest))
-	if end > int64(len(data)) {
-		end = int64(len(data))
+	if n.ctrl == nil {
+		return nil, syscall.EIO
 	}
-	return fuse.ReadResultData(data[off:end]), fs.OK
+	cnt, err := n.ctrl.ReadAt(ctx, n.info, dest, off)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, syscall.EIO
+	}
+	return fuse.ReadResultData(dest[:cnt]), fs.OK
 }
 
 // Mount mounts the tree at mountPoint and blocks until it is unmounted.
-func Mount(mountPoint string, dt *DirTree, debug bool) error {
-	server, err := fs.Mount(mountPoint, NewRoot(dt), &fs.Options{
+func Mount(mountPoint string, dt *DirTree, ctrl *FileController, debug bool) error {
+	server, err := fs.Mount(mountPoint, NewRoot(dt, ctrl), &fs.Options{
 		MountOptions: fuse.MountOptions{
 			FsName: "taas",
 			Name:   "taas",

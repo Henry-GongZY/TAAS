@@ -2,9 +2,12 @@ package fio
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"syscall"
 	"testing"
 
+	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
 	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
@@ -15,7 +18,7 @@ func newTestRoot() *Node {
 			{Name: "a.txt", Size: 5},
 			{Name: "sub", IsDir: true},
 		},
-	}})
+	}}, nil)
 }
 
 func TestGetattrModes(t *testing.T) {
@@ -80,20 +83,41 @@ func TestOpenReadOnly(t *testing.T) {
 	}
 }
 
-func TestRead(t *testing.T) {
-	root := newTestRoot()
-	file := &Node{info: &root.info.Children[0]}
-	buf := make([]byte, 4)
-	res, errno := file.Read(context.Background(), nil, buf, 0)
+func TestReadViaController(t *testing.T) {
+	ctrl := NewFileController(4, storage.NewMockRemoteStorage())
+	src := filepath.Join(t.TempDir(), "src")
+	if err := os.WriteFile(src, []byte("0123456789"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := ctrl.UploadFile(context.Background(), src, "f")
+	if err != nil {
+		t.Fatal(err)
+	}
+	file := &Node{info: fi, ctrl: ctrl}
+	buf := make([]byte, 6)
+	res, errno := file.Read(context.Background(), nil, buf, 3)
 	if errno != 0 {
 		t.Fatal(errno)
 	}
-	data, _ := res.Bytes(buf)
-	if string(data) != "This" {
+	if data, _ := res.Bytes(buf); string(data) != "345678" {
 		t.Fatalf("got %q", data)
 	}
-	res, _ = file.Read(context.Background(), nil, buf, 1<<20)
+	res, _ = file.Read(context.Background(), nil, buf, 100)
 	if data, _ := res.Bytes(buf); len(data) != 0 {
 		t.Fatalf("expected EOF, got %q", data)
+	}
+}
+
+func TestReadWithoutControllerIsEIO(t *testing.T) {
+	root := newTestRoot()
+	file := &Node{info: &root.info.Children[0]}
+	if _, errno := file.Read(context.Background(), nil, make([]byte, 4), 0); errno != syscall.EIO {
+		t.Fatalf("errno = %v", errno)
+	}
+}
+
+func TestReadDirIsEISDIR(t *testing.T) {
+	if _, errno := newTestRoot().Read(context.Background(), nil, make([]byte, 4), 0); errno != syscall.EISDIR {
+		t.Fatalf("errno = %v", errno)
 	}
 }

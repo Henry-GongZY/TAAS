@@ -6,16 +6,27 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
 )
+
+// ChunkInfo describes one chunk of a file stored remotely.
+type ChunkInfo struct {
+	Index int              `json:"index"`
+	Size  int64            `json:"size"`
+	Hash  string           `json:"hash"`
+	Ref   storage.ChunkRef `json:"ref"`
+}
 
 // FileInfo represents a file or directory's metadata.
 type FileInfo struct {
-	Name     string     `json:"name"`
-	Path     string     `json:"path"`
-	IsDir    bool       `json:"isDir"`
-	Size     int64      `json:"size,omitempty"`
-	ModTime  time.Time  `json:"modTime,omitempty"`
-	Children []FileInfo `json:"children,omitempty"`
+	Name     string      `json:"name"`
+	Path     string      `json:"path"`
+	IsDir    bool        `json:"isDir"`
+	Size     int64       `json:"size,omitempty"`
+	ModTime  time.Time   `json:"modTime,omitempty"`
+	Children []FileInfo  `json:"children,omitempty"`
+	Chunks   []ChunkInfo `json:"chunks,omitempty"`
 }
 
 // DirTree represents a directory tree and provides methods for saving and loading.
