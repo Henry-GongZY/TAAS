@@ -1,12 +1,17 @@
 package cli
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio"
 	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
+	"github.com/Henry-GongZY/TAAS/internal/server"
 	"github.com/spf13/cobra"
 )
 
@@ -18,6 +23,10 @@ var (
 	configPath  string
 	encryptFlag bool
 	keyFileFlag string
+
+	serveAddr   string
+	serveWebDir string
+	serveDemo   bool
 
 	// newStorage builds the remote backend; tests replace it with a mock.
 	newStorage = func() (storage.RemoteStorage, error) {
@@ -40,11 +49,10 @@ func defaultIndexPath() string {
 	return filepath.Join(home, ".taas", "index.json")
 }
 
-// controller opens the backend and loads the persisted index.
-func controller() (*fio.FileController, error) {
+func controllerWithMeta() (*fio.FileController, cryptoSettings, error) {
 	cfg, err := loadConfigFile(configPath)
 	if err != nil {
-		return nil, err
+		return nil, cryptoSettings{}, err
 	}
 	var ov overrides
 	if f := RootCmd.PersistentFlags(); f.Changed("encrypt") {
@@ -55,23 +63,29 @@ func controller() (*fio.FileController, error) {
 	}
 	cs, err := resolveCrypto(cfg, getenv, ov)
 	if err != nil {
-		return nil, err
+		return nil, cryptoSettings{}, err
 	}
 	inner, err := newStorage()
 	if err != nil {
-		return nil, err
+		return nil, cryptoSettings{}, err
 	}
 	// Always wrap: even with encryption off, previously encrypted chunks must
 	// produce a clear "key required" error instead of garbage.
 	st, err := storage.NewEncryptedStorage(inner, cs.Key, cs.Encrypt)
 	if err != nil {
-		return nil, err
+		return nil, cryptoSettings{}, err
 	}
 	c := fio.NewFileController(chunkSize, st)
 	if err := c.LoadIndex(indexPath); err != nil {
-		return nil, err
+		return nil, cryptoSettings{}, err
 	}
-	return c, nil
+	return c, cs, nil
+}
+
+// controller opens the backend and loads the persisted index.
+func controller() (*fio.FileController, error) {
+	c, _, err := controllerWithMeta()
+	return c, err
 }
 
 func init() {
@@ -197,5 +211,64 @@ func init() {
 	}
 	mountCmd.Flags().BoolVar(&debugFuse, "debug", false, "enable FUSE debug logging")
 
-	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd)
+	serveCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Start the local HTTP API and web UI server",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var (
+				c    *fio.FileController
+				opts server.Options
+			)
+			if serveDemo {
+				c, opts = newDemoController()
+			} else {
+				var cs cryptoSettings
+				var err error
+				c, cs, err = controllerWithMeta()
+				if err != nil {
+					return err
+				}
+				c.SetIndexPath(indexPath)
+				opts = server.Options{
+					ChunkSize: chunkSize,
+					Encrypt:   cs.Encrypt,
+					HasKey:    len(cs.Key) > 0,
+				}
+			}
+			opts.WebDir = serveWebDir
+			srv := server.New(c, opts)
+			fmt.Fprintf(cmd.OutOrStdout(), "TAAS web server listening on http://%s (demo=%v)\n", serveAddr, serveDemo)
+			return http.ListenAndServe(serveAddr, srv)
+		},
+	}
+	serveCmd.Flags().StringVar(&serveAddr, "addr", "127.0.0.1:8080", "address to listen on")
+	serveCmd.Flags().StringVar(&serveWebDir, "web-dir", "web/dist", "directory containing built frontend assets")
+	serveCmd.Flags().BoolVar(&serveDemo, "demo", false, "run with in-memory mock storage and sample files")
+
+	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd, serveCmd)
+}
+
+func newDemoController() (*fio.FileController, server.Options) {
+	mock := storage.NewMockRemoteStorage()
+	key, _ := storage.GenerateKey()
+	enc, _ := storage.NewEncryptedStorage(mock, key, true)
+	c := fio.NewFileController(64*1024, enc)
+	ctx := context.Background()
+	now := time.Now()
+	_ = c.Mkdir("文档")
+	_ = c.Mkdir("备份")
+	_ = c.Mkdir("媒体")
+	_, _ = c.UploadReader(ctx, "README.md", strings.NewReader("# TAAS\n\nTelegram as a storage demo workspace.\n"), now.Add(-2*time.Hour))
+	_, _ = c.UploadReader(ctx, "文档/架构设计.md", strings.NewReader("# 架构设计\n\nCLI / FUSE / Web UI -> FileController -> EncryptedStorage -> TelegramStorage\n"), now.Add(-40*time.Minute))
+	_, _ = c.UploadReader(ctx, "文档/使用规范.txt", strings.NewReader("1. 使用私有群组或频道存放分片\n2. 遵守 Bot API 限流与 retry_after\n3. 妥善备份 index.json 与密钥\n"), now.Add(-3*time.Hour))
+	_, _ = c.UploadReader(ctx, "备份/index-snapshot.json", strings.NewReader(`{"files":{},"dirs":["文档","备份","媒体"]}`), now.Add(-24*time.Hour))
+	_, _ = c.UploadReader(ctx, "媒体/sample-video.mp4", strings.NewReader(strings.Repeat("0123456789abcdef", 9500)), now.Add(-6*time.Hour))
+
+	return c, server.Options{
+		ChunkSize: 64 * 1024,
+		Encrypt:   true,
+		HasKey:    true,
+		Demo:      true,
+	}
 }

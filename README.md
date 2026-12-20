@@ -29,7 +29,19 @@ taas ls
 taas get docs/report.pdf ./copy.pdf
 taas rm docs/report.pdf
 taas mount ~/telegram                   # needs FUSE (fuse3); read/write
+taas serve --addr 127.0.0.1:8080        # start local REST API + Web UI (serves web/dist)
 ```
+
+### Web UI (Material UI)
+
+A modern Material Design 3 web console lives in `web/` (Vite + React + TypeScript + MUI v7):
+
+```sh
+cd web && npm install && npm run build  # build static bundle to web/dist
+taas serve --demo                       # preview with in-memory mock data (no Telegram token needed)
+```
+
+For frontend development with hot reload, run `taas serve --demo` and `npm run dev` in `web/` (Vite proxies `/api` to `127.0.0.1:8080`).
 
 The index (file name -> chunk map) lives in `~/.taas/index.json` (`--index`). **Back it up**:
 without it the chunks on Telegram cannot be turned back into files.
