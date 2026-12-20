@@ -1,123 +1,224 @@
 package fio
 
 import (
-	"context"
 	"os"
 	"path/filepath"
-	"syscall"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
-	"github.com/hanwen/go-fuse/v2/fuse"
 )
 
-func newTestRoot() *Node {
-	return NewRoot(&DirTree{Root: FileInfo{
-		Name: "root", IsDir: true,
-		Children: []FileInfo{
-			{Name: "a.txt", Size: 5},
-			{Name: "sub", IsDir: true},
-		},
-	}}, nil)
+// mountForTest mounts a controller backed by a mock store in a temp dir.
+// The test is skipped when the environment cannot mount FUSE filesystems.
+func mountForTest(t *testing.T, chunk int64) (string, *FileController, *storage.MockRemoteStorage) {
+	t.Helper()
+	mock := storage.NewMockRemoteStorage()
+	c := NewFileController(chunk, mock)
+	mnt := t.TempDir()
+	srv, err := MountServer(mnt, c, os.Getenv("TAAS_FUSE_DEBUG") != "")
+	if err != nil {
+		t.Skipf("FUSE not available: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Unmount() })
+	return mnt, c, mock
 }
 
-func TestGetattrModes(t *testing.T) {
-	root := newTestRoot()
-	var out fuse.AttrOut
-	if errno := root.Getattr(context.Background(), nil, &out); errno != 0 {
-		t.Fatal(errno)
-	}
-	if out.Mode != syscall.S_IFDIR|0755 {
-		t.Fatalf("dir mode = %o", out.Mode)
-	}
-	file := &Node{info: &root.info.Children[0]}
-	if errno := file.Getattr(context.Background(), nil, &out); errno != 0 {
-		t.Fatal(errno)
-	}
-	if out.Mode != syscall.S_IFREG|0644 || out.Size != 5 {
-		t.Fatalf("file mode=%o size=%d", out.Mode, out.Size)
-	}
-}
-
-func TestReaddir(t *testing.T) {
-	ds, errno := newTestRoot().Readdir(context.Background())
-	if errno != 0 {
-		t.Fatal(errno)
-	}
-	n := 0
-	for ds.HasNext() {
-		if _, e := ds.Next(); e != 0 {
-			t.Fatal(e)
-		}
-		n++
-	}
-	if n != 2 {
-		t.Fatalf("entries = %d", n)
-	}
-}
-
-func TestReaddirOnFile(t *testing.T) {
-	root := newTestRoot()
-	file := &Node{info: &root.info.Children[0]}
-	if _, errno := file.Readdir(context.Background()); errno != syscall.ENOTDIR {
-		t.Fatalf("errno = %v", errno)
-	}
-}
-
-func TestOpenReadOnly(t *testing.T) {
-	root := newTestRoot()
-	file := &Node{info: &root.info.Children[0]}
-	ctx := context.Background()
-	if _, _, e := file.Open(ctx, syscall.O_RDONLY); e != 0 {
-		t.Fatalf("rdonly open: %v", e)
-	}
-	if _, _, e := file.Open(ctx, syscall.O_WRONLY); e != syscall.EROFS {
-		t.Fatalf("wronly open: %v", e)
-	}
-	if _, _, e := file.Open(ctx, syscall.O_RDWR); e != syscall.EROFS {
-		t.Fatalf("rdwr open: %v", e)
-	}
-	dir := &Node{info: &root.info.Children[1]}
-	if _, _, e := dir.Open(ctx, syscall.O_RDONLY); e != syscall.EISDIR {
-		t.Fatalf("dir open: %v", e)
-	}
-}
-
-func TestReadViaController(t *testing.T) {
-	ctrl := NewFileController(4, storage.NewMockRemoteStorage())
-	src := filepath.Join(t.TempDir(), "src")
-	if err := os.WriteFile(src, []byte("0123456789"), 0644); err != nil {
+func TestFuseWriteReadRoundTrip(t *testing.T) {
+	mnt, c, mock := mountForTest(t, 4)
+	p := filepath.Join(mnt, "hello.txt")
+	if err := os.WriteFile(p, []byte("hello telegram!"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	fi, err := ctrl.UploadFile(context.Background(), src, "f")
+	got, err := os.ReadFile(p)
+	if err != nil || string(got) != "hello telegram!" {
+		t.Fatalf("read back: %q %v", got, err)
+	}
+	st, err := os.Stat(p)
+	if err != nil || st.Size() != 15 || st.IsDir() {
+		t.Fatalf("stat: %+v %v", st, err)
+	}
+	fi, err := c.Stat("hello.txt")
+	if err != nil || len(fi.Chunks) != 4 || mock.Len() != 4 {
+		t.Fatalf("expected 4 chunks uploaded, got %v / remote %d (%v)", fi, mock.Len(), err)
+	}
+}
+
+func TestFuseManySmallWritesUploadOnce(t *testing.T) {
+	mnt, _, mock := mountForTest(t, 1<<20)
+	f, err := os.Create(filepath.Join(mnt, "log.txt"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	file := &Node{info: fi, ctrl: ctrl}
-	buf := make([]byte, 6)
-	res, errno := file.Read(context.Background(), nil, buf, 3)
-	if errno != 0 {
-		t.Fatal(errno)
+	for i := 0; i < 50; i++ {
+		if _, err := f.WriteString("line\n"); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if data, _ := res.Bytes(buf); string(data) != "345678" {
-		t.Fatalf("got %q", data)
+	if mock.Len() != 0 {
+		t.Fatalf("data uploaded before close: %d chunks", mock.Len())
 	}
-	res, _ = file.Read(context.Background(), nil, buf, 100)
-	if data, _ := res.Bytes(buf); len(data) != 0 {
-		t.Fatalf("expected EOF, got %q", data)
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
 	}
-}
-
-func TestReadWithoutControllerIsEIO(t *testing.T) {
-	root := newTestRoot()
-	file := &Node{info: &root.info.Children[0]}
-	if _, errno := file.Read(context.Background(), nil, make([]byte, 4), 0); errno != syscall.EIO {
-		t.Fatalf("errno = %v", errno)
+	if mock.Len() != 1 {
+		t.Fatalf("remote chunks = %d, want exactly 1", mock.Len())
+	}
+	b, _ := os.ReadFile(filepath.Join(mnt, "log.txt"))
+	if string(b) != strings.Repeat("line\n", 50) {
+		t.Fatal("content mismatch")
 	}
 }
 
-func TestReadDirIsEISDIR(t *testing.T) {
-	if _, errno := newTestRoot().Read(context.Background(), nil, make([]byte, 4), 0); errno != syscall.EISDIR {
-		t.Fatalf("errno = %v", errno)
+func TestFuseOverwriteAndAppend(t *testing.T) {
+	mnt, _, mock := mountForTest(t, 4)
+	p := filepath.Join(mnt, "f.txt")
+	_ = os.WriteFile(p, []byte("0123456789"), 0644)
+	if err := os.WriteFile(p, []byte("ab"), 0644); err != nil { // truncate + write
+		t.Fatal(err)
 	}
+	if b, _ := os.ReadFile(p); string(b) != "ab" {
+		t.Fatalf("after overwrite: %q", b)
+	}
+	if mock.Len() != 1 {
+		t.Fatalf("old chunks leaked: %d", mock.Len())
+	}
+	f, err := os.OpenFile(p, os.O_APPEND|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = f.WriteString("cdef")
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "abcdef" {
+		t.Fatalf("after append: %q", b)
+	}
+}
+
+func TestFuseTruncate(t *testing.T) {
+	mnt, _, _ := mountForTest(t, 4)
+	p := filepath.Join(mnt, "t.txt")
+	_ = os.WriteFile(p, []byte("0123456789"), 0644)
+	if err := os.Truncate(p, 3); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "012" {
+		t.Fatalf("got %q", b)
+	}
+	if err := os.Truncate(p, 6); err != nil { // extends with zeros
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(p); string(b) != "012\x00\x00\x00" {
+		t.Fatalf("got %q", b)
+	}
+}
+
+func TestFuseDirectoriesAndRename(t *testing.T) {
+	mnt, _, _ := mountForTest(t, 4)
+	if err := os.MkdirAll(filepath.Join(mnt, "a", "b"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(filepath.Join(mnt, "a", "b", "x.txt"), []byte("xx"), 0644)
+	_ = os.WriteFile(filepath.Join(mnt, "a", "y.txt"), []byte("yy"), 0644)
+
+	ents, err := os.ReadDir(filepath.Join(mnt, "a"))
+	if err != nil || len(ents) != 2 || ents[0].Name() != "b" || !ents[0].IsDir() || ents[1].Name() != "y.txt" {
+		t.Fatalf("readdir: %v %v", ents, err)
+	}
+	if err := os.Rename(filepath.Join(mnt, "a", "y.txt"), filepath.Join(mnt, "z.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(mnt, "z.txt")); string(b) != "yy" {
+		t.Fatalf("renamed file: %q", b)
+	}
+	if err := os.Rename(filepath.Join(mnt, "a"), filepath.Join(mnt, "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(filepath.Join(mnt, "moved", "b", "x.txt")); string(b) != "xx" {
+		t.Fatalf("file under renamed dir: %q", b)
+	}
+	if _, err := os.Stat(filepath.Join(mnt, "a")); !os.IsNotExist(err) {
+		t.Fatalf("old dir still visible: %v", err)
+	}
+}
+
+func TestFuseRemove(t *testing.T) {
+	mnt, c, mock := mountForTest(t, 4)
+	_ = os.MkdirAll(filepath.Join(mnt, "d"), 0755)
+	p := filepath.Join(mnt, "d", "f.txt")
+	_ = os.WriteFile(p, []byte("0123456789"), 0644)
+	if err := os.Remove(filepath.Join(mnt, "d")); err == nil {
+		t.Fatal("rmdir of non-empty directory must fail")
+	}
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	if mock.Len() != 0 {
+		t.Fatalf("remote chunks left: %d", mock.Len())
+	}
+	if _, err := os.Stat(p); !os.IsNotExist(err) {
+		t.Fatalf("file still visible: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(mnt, "d")); err != nil {
+		t.Fatalf("directory must survive deleting its last file: %v", err)
+	}
+	if err := os.Remove(filepath.Join(mnt, "d")); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.List()) != 0 {
+		t.Fatal("index not empty")
+	}
+}
+
+func TestFuseExclusiveCreateAndErrors(t *testing.T) {
+	mnt, _, _ := mountForTest(t, 4)
+	p := filepath.Join(mnt, "e.txt")
+	f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	if _, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0644); !os.IsExist(err) {
+		t.Fatalf("second exclusive create: %v", err)
+	}
+	if _, err := os.ReadFile(filepath.Join(mnt, "nope")); !os.IsNotExist(err) {
+		t.Fatalf("missing file: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(mnt, "e.txt", "sub"), 0755); err == nil {
+		t.Fatal("mkdir below a file must fail")
+	}
+}
+
+func TestFuseChangesPersistToIndex(t *testing.T) {
+	mock := storage.NewMockRemoteStorage()
+	c := NewFileController(4, mock)
+	idx := filepath.Join(t.TempDir(), "index.json")
+	c.SetIndexPath(idx)
+	mnt := t.TempDir()
+	srv, err := MountServer(mnt, c, false)
+	if err != nil {
+		t.Skipf("FUSE not available: %v", err)
+	}
+	_ = os.Mkdir(filepath.Join(mnt, "empty"), 0755)
+	_ = os.WriteFile(filepath.Join(mnt, "keep.txt"), []byte("persist me"), 0644)
+	_ = srv.Unmount()
+
+	// "restart": a fresh controller on the same remote store and index file
+	c2 := NewFileController(4, mock)
+	if err := c2.LoadIndex(idx); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(t.TempDir(), "out")
+	if err := c2.DownloadFile(t.Context(), "keep.txt", out); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(out); string(b) != "persist me" {
+		t.Fatalf("got %q", b)
+	}
+	if isDir, _, err := c2.Kind("empty"); err != nil || !isDir {
+		t.Fatalf("empty dir lost: %v %v", isDir, err)
+	}
+	time.Sleep(10 * time.Millisecond)
 }

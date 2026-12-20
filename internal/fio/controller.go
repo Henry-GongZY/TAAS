@@ -9,7 +9,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
+	"strings"
 	"sync"
+	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
 	"github.com/Henry-GongZY/TAAS/pkg"
@@ -36,10 +39,20 @@ const (
 )
 
 var (
-	// ErrNotFound is returned when a remote file name is unknown.
+	// ErrNotFound is returned when a remote file or directory is unknown.
 	ErrNotFound = errors.New("file not found")
 	// ErrChecksum is returned when a chunk fails integrity verification.
 	ErrChecksum = errors.New("chunk checksum mismatch")
+	// ErrExists is returned when the target name is already taken.
+	ErrExists = errors.New("already exists")
+	// ErrNotEmpty is returned when removing or replacing a non-empty directory.
+	ErrNotEmpty = errors.New("directory not empty")
+	// ErrIsDir is returned when a file operation targets a directory.
+	ErrIsDir = errors.New("is a directory")
+	// ErrNotDir is returned when a path component is a file instead of a directory.
+	ErrNotDir = errors.New("not a directory")
+	// ErrInvalidName is returned for empty names or impossible moves.
+	ErrInvalidName = errors.New("invalid name")
 )
 
 type FileConfig struct {
@@ -54,7 +67,11 @@ type FileController struct {
 	cache         *chunkCache
 
 	mu     sync.RWMutex
-	fileDB map[string]*FileInfo
+	fileDB map[string]*FileInfo // keyed by clean "a/b/c" name; entries are never mutated in place
+	dirs   map[string]struct{}  // explicitly created (possibly empty) directories
+
+	persistMu sync.Mutex
+	indexPath string
 }
 
 // NewFileController creates a controller. A non-positive size selects DefaultChunkSize.
@@ -70,7 +87,42 @@ func NewFileController(size int64, store storage.RemoteStorage) *FileController 
 		remoteStorage: store,
 		cache:         newChunkCache(DefaultCacheChunks),
 		fileDB:        make(map[string]*FileInfo),
+		dirs:          make(map[string]struct{}),
 	}
+}
+
+// SetIndexPath enables auto-saving: every mutation persists the index to path.
+func (c *FileController) SetIndexPath(p string) {
+	c.persistMu.Lock()
+	c.indexPath = p
+	c.persistMu.Unlock()
+}
+
+// persist saves the index if auto-saving is enabled. Holding persistMu while
+// snapshotting guarantees the last writer always saves the newest state.
+func (c *FileController) persist() error {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	if c.indexPath == "" {
+		return nil
+	}
+	if err := c.saveIndexLocked(c.indexPath); err != nil {
+		return fmt.Errorf("save index: %w", err)
+	}
+	return nil
+}
+
+// cleanName normalises a remote name to "a/b/c" form ("" is the root).
+func cleanName(n string) string {
+	return strings.Trim(path.Clean("/"+n), "/")
+}
+
+func parentOf(name string) string {
+	i := strings.LastIndexByte(name, '/')
+	if i < 0 {
+		return ""
+	}
+	return name[:i]
 }
 
 // UploadFile splits the local file at filePath into chunks, uploads them and
@@ -89,26 +141,43 @@ func (c *FileController) UploadFile(ctx context.Context, filePath, remoteName st
 	if st.IsDir() {
 		return nil, fmt.Errorf("%s is a directory", filePath)
 	}
+	return c.UploadReader(ctx, remoteName, f, st.ModTime())
+}
 
+// UploadReader chunks and uploads everything r yields and records it as remoteName,
+// replacing any previous version.
+func (c *FileController) UploadReader(ctx context.Context, remoteName string, r io.Reader, modTime time.Time) (*FileInfo, error) {
+	name := cleanName(remoteName)
+	if name == "" {
+		return nil, ErrInvalidName
+	}
+	if err := c.checkWritable(name); err != nil {
+		return nil, err
+	}
 	// A unique id per upload keeps chunk names distinct, so overwriting a file
 	// never clobbers (or deletes) the chunks of the other version.
 	uploadID, err := newUploadID()
 	if err != nil {
 		return nil, err
 	}
-	fi := &FileInfo{Name: remoteName, Path: remoteName, Size: st.Size(), ModTime: st.ModTime()}
-	buf := make([]byte, c.config.MaxChunkSize)
+	fi := &FileInfo{Name: name, Path: name, ModTime: modTime}
 	for idx := 0; ; idx++ {
-		n, rerr := io.ReadFull(f, buf)
+		if err := ctx.Err(); err != nil {
+			c.rollback(fi.Chunks)
+			return nil, err
+		}
+		var bb bytes.Buffer
+		n, rerr := io.CopyN(&bb, r, c.config.MaxChunkSize)
 		if n > 0 {
-			ci, uerr := c.uploadChunk(ctx, remoteName+"."+uploadID, idx, buf[:n])
+			ci, uerr := c.uploadChunk(ctx, name+"."+uploadID, idx, bb.Bytes())
 			if uerr != nil {
 				c.rollback(fi.Chunks)
 				return nil, uerr
 			}
 			fi.Chunks = append(fi.Chunks, ci)
+			fi.Size += n
 		}
-		if rerr == io.EOF || rerr == io.ErrUnexpectedEOF {
+		if rerr == io.EOF {
 			break
 		}
 		if rerr != nil {
@@ -118,13 +187,40 @@ func (c *FileController) UploadFile(ctx context.Context, filePath, remoteName st
 	}
 
 	c.mu.Lock()
-	old := c.fileDB[remoteName]
-	c.fileDB[remoteName] = fi
+	if err := c.checkWritableLocked(name); err != nil { // state may have changed during the upload
+		c.mu.Unlock()
+		c.rollback(fi.Chunks)
+		return nil, err
+	}
+	old := c.fileDB[name]
+	c.fileDB[name] = fi
 	c.mu.Unlock()
 	if old != nil { // overwrite: drop the previous version's chunks
 		c.rollback(old.Chunks)
 	}
+	if err := c.persist(); err != nil {
+		return fi, err
+	}
 	return fi, nil
+}
+
+func (c *FileController) checkWritable(name string) error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.checkWritableLocked(name)
+}
+
+// checkWritableLocked verifies name is not a directory and no ancestor is a file.
+func (c *FileController) checkWritableLocked(name string) error {
+	if c.isDirLocked(name) {
+		return ErrIsDir
+	}
+	for p := parentOf(name); p != ""; p = parentOf(p) {
+		if _, ok := c.fileDB[p]; ok {
+			return ErrNotDir
+		}
+	}
+	return nil
 }
 
 func (c *FileController) uploadChunk(ctx context.Context, name string, idx int, data []byte) (ChunkInfo, error) {
@@ -133,7 +229,7 @@ func (c *FileController) uploadChunk(ctx context.Context, name string, idx int, 
 		return ChunkInfo{}, err
 	}
 	chunkName := fmt.Sprintf("%s.part%06d", name, idx)
-	ref, err := c.remoteStorage.UploadChunk(ctx, chunkName, bytesReader(data))
+	ref, err := c.remoteStorage.UploadChunk(ctx, chunkName, bytes.NewReader(data))
 	if err != nil {
 		return ChunkInfo{}, fmt.Errorf("upload chunk %d: %w", idx, err)
 	}
@@ -155,7 +251,7 @@ func (c *FileController) rollback(chunks []ChunkInfo) {
 func (c *FileController) Stat(remoteName string) (*FileInfo, error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	fi, ok := c.fileDB[remoteName]
+	fi, ok := c.fileDB[cleanName(remoteName)]
 	if !ok {
 		return nil, ErrNotFound
 	}
@@ -233,21 +329,31 @@ func (c *FileController) ReadAt(ctx context.Context, fi *FileInfo, p []byte, off
 
 // DeleteFile removes a file's chunks from remote storage and the index.
 func (c *FileController) DeleteFile(ctx context.Context, fileName string) error {
+	name := cleanName(fileName)
 	c.mu.Lock()
-	fi, ok := c.fileDB[fileName]
-	if ok {
-		delete(c.fileDB, fileName)
-	}
-	c.mu.Unlock()
+	fi, ok := c.fileDB[name]
 	if !ok {
+		isDir := c.isDirLocked(name)
+		c.mu.Unlock()
+		if isDir {
+			return fmt.Errorf("%s: %w", fileName, ErrIsDir)
+		}
 		return fmt.Errorf("%s: %w", fileName, ErrNotFound)
 	}
+	delete(c.fileDB, name)
+	c.keepParentLocked(name)
+	c.mu.Unlock()
+
 	var firstErr error
 	for _, ch := range fi.Chunks {
 		c.cache.Remove(ch.Ref.ID)
 		if err := c.remoteStorage.DeleteChunk(ctx, ch.Ref); err != nil && firstErr == nil {
 			firstErr = err
 		}
+	}
+	// persist even if a remote delete failed: the entry is already gone from the index
+	if err := c.persist(); err != nil && firstErr == nil {
+		firstErr = err
 	}
 	return firstErr
 }
@@ -275,8 +381,6 @@ func (c *FileController) loadChunk(ctx context.Context, ch ChunkInfo) ([]byte, e
 	c.cache.Put(ch.Ref.ID, data)
 	return data, nil
 }
-
-func bytesReader(b []byte) io.Reader { return bytes.NewReader(b) }
 
 func newUploadID() (string, error) {
 	b := make([]byte, 6)

@@ -11,11 +11,28 @@ import (
 	"time"
 )
 
+// indexFile is the on-disk format of the index.
+type indexFile struct {
+	Files map[string]*FileInfo `json:"files"`
+	Dirs  []string             `json:"dirs,omitempty"`
+}
+
 // SaveIndex atomically writes the file index (name -> chunk map) to path.
 // The file is created with mode 0600 because it describes private data.
 func (c *FileController) SaveIndex(path string) error {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
+	return c.saveIndexLocked(path)
+}
+
+func (c *FileController) saveIndexLocked(path string) error {
 	c.mu.RLock()
-	data, err := json.MarshalIndent(c.fileDB, "", "  ")
+	idx := indexFile{Files: c.fileDB}
+	for d := range c.dirs {
+		idx.Dirs = append(idx.Dirs, d)
+	}
+	sort.Strings(idx.Dirs)
+	data, err := json.MarshalIndent(idx, "", "  ")
 	c.mu.RUnlock()
 	if err != nil {
 		return err
@@ -52,12 +69,19 @@ func (c *FileController) LoadIndex(path string) error {
 	if err != nil {
 		return err
 	}
-	db := make(map[string]*FileInfo)
-	if err := json.Unmarshal(data, &db); err != nil {
+	var idx indexFile
+	if err := json.Unmarshal(data, &idx); err != nil {
 		return fmt.Errorf("parse index %s: %w", path, err)
 	}
+	if idx.Files == nil {
+		idx.Files = make(map[string]*FileInfo)
+	}
+	dirs := make(map[string]struct{}, len(idx.Dirs))
+	for _, d := range idx.Dirs {
+		dirs[d] = struct{}{}
+	}
 	c.mu.Lock()
-	c.fileDB = db
+	c.fileDB, c.dirs = idx.Files, dirs
 	c.mu.Unlock()
 	return nil
 }

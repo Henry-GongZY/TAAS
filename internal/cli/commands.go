@@ -124,14 +124,15 @@ func init() {
 
 	mountCmd := &cobra.Command{
 		Use:   "mount <mountpoint>",
-		Short: "Mount the stored files as a read-only filesystem (needs FUSE)",
+		Short: "Mount the stored files as a filesystem (needs FUSE)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			c, err := controller()
 			if err != nil {
 				return err
 			}
-			return fio.Mount(args[0], c.Tree(), c, debugFuse)
+			c.SetIndexPath(indexPath) // persist every change made through the mount
+			return fio.Mount(args[0], c, debugFuse)
 		},
 	}
 	mountCmd.Flags().BoolVar(&debugFuse, "debug", false, "enable FUSE debug logging")
