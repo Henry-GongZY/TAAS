@@ -14,8 +14,12 @@ import (
 // For Telegram this would carry file_id / message_id / chat_id information in ID.
 type ChunkRef struct {
 	ID   string `json:"id"`
-	Size int64  `json:"size"`
-	Hash string `json:"hash"`
+	Size int64  `json:"size"` // plaintext size
+	Hash string `json:"hash"` // md5 of the plaintext
+	// Enc names the client-side encryption scheme applied to this chunk
+	// ("" means stored as plaintext). Recording it per chunk makes it safe to
+	// switch encryption on or off at any time.
+	Enc string `json:"enc,omitempty"`
 }
 
 // RemoteStorage 是远程存储服务的抽象接口

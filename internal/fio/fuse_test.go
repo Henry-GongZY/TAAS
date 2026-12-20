@@ -1,6 +1,8 @@
 package fio
 
 import (
+	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -231,4 +233,43 @@ func TestFuseChangesPersistToIndex(t *testing.T) {
 		t.Fatalf("empty dir lost: %v %v", isDir, err)
 	}
 	time.Sleep(10 * time.Millisecond)
+}
+
+func TestFuseWithEncryptionStoresOnlyCiphertext(t *testing.T) {
+	mock := storage.NewMockRemoteStorage()
+	enc, err := storage.NewEncryptedStorage(mock, bytes.Repeat([]byte{3}, storage.KeySize), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := NewFileController(8, enc)
+	mnt := t.TempDir()
+	srv, err := MountServer(mnt, c, false)
+	if err != nil {
+		skipOrFailNoFuse(t, err)
+	}
+	t.Cleanup(func() { _ = srv.Unmount() })
+
+	secret := "classified: the launch code is 0000"
+	p := filepath.Join(mnt, "doc.txt")
+	if err := os.WriteFile(p, []byte(secret), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := os.ReadFile(p); err != nil || string(b) != secret {
+		t.Fatalf("read back through mount: %q %v", b, err)
+	}
+	fi, _ := c.Stat("doc.txt")
+	for _, ch := range fi.Chunks {
+		if ch.Ref.Enc == "" {
+			t.Fatal("chunk not marked encrypted")
+		}
+		rc, err := mock.DownloadChunk(t.Context(), storage.ChunkRef{ID: ch.Ref.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := io.ReadAll(rc)
+		rc.Close()
+		if bytes.Contains(raw, []byte("classified")) || bytes.Contains(raw, []byte("launch")) {
+			t.Fatal("plaintext visible in remote storage")
+		}
+	}
 }

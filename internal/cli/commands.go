@@ -15,6 +15,10 @@ var (
 	chunkSize int64
 	debugFuse bool
 
+	configPath  string
+	encryptFlag bool
+	keyFileFlag string
+
 	// newStorage builds the remote backend; tests replace it with a mock.
 	newStorage = func() (storage.RemoteStorage, error) {
 		cfg, err := storage.TelegramConfigFromEnv()
@@ -23,6 +27,9 @@ var (
 		}
 		return storage.NewTelegramStorage(cfg)
 	}
+
+	// getenv is replaceable in tests.
+	getenv = os.Getenv
 )
 
 func defaultIndexPath() string {
@@ -35,7 +42,28 @@ func defaultIndexPath() string {
 
 // controller opens the backend and loads the persisted index.
 func controller() (*fio.FileController, error) {
-	st, err := newStorage()
+	cfg, err := loadConfigFile(configPath)
+	if err != nil {
+		return nil, err
+	}
+	var ov overrides
+	if f := RootCmd.PersistentFlags(); f.Changed("encrypt") {
+		ov.encrypt = &encryptFlag
+	}
+	if f := RootCmd.PersistentFlags(); f.Changed("key-file") {
+		ov.keyFile = &keyFileFlag
+	}
+	cs, err := resolveCrypto(cfg, getenv, ov)
+	if err != nil {
+		return nil, err
+	}
+	inner, err := newStorage()
+	if err != nil {
+		return nil, err
+	}
+	// Always wrap: even with encryption off, previously encrypted chunks must
+	// produce a clear "key required" error instead of garbage.
+	st, err := storage.NewEncryptedStorage(inner, cs.Key, cs.Encrypt)
 	if err != nil {
 		return nil, err
 	}
@@ -49,6 +77,34 @@ func controller() (*fio.FileController, error) {
 func init() {
 	RootCmd.PersistentFlags().StringVar(&indexPath, "index", defaultIndexPath(), "path of the local file index")
 	RootCmd.PersistentFlags().Int64Var(&chunkSize, "chunk-size", fio.DefaultChunkSize, "chunk size in bytes (must stay below Telegram's 20MB limit)")
+
+	RootCmd.PersistentFlags().StringVar(&configPath, "config", defaultConfigPath(), "path of the optional JSON config file")
+	RootCmd.PersistentFlags().BoolVar(&encryptFlag, "encrypt", false, "encrypt new chunks client-side with AES-256-GCM (overrides config and "+envEncrypt+")")
+	RootCmd.PersistentFlags().StringVar(&keyFileFlag, "key-file", "", "path of the encryption key file (default ~/.taas/key when encryption is enabled)")
+
+	keygenCmd := &cobra.Command{
+		Use:   "keygen [path]",
+		Short: "Generate an encryption key file (default ~/.taas/key)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			p := defaultKeyPath()
+			if len(args) == 1 {
+				p = args[0]
+			}
+			if err := os.MkdirAll(filepath.Dir(p), 0700); err != nil {
+				return err
+			}
+			k, err := storage.GenerateKey()
+			if err != nil {
+				return err
+			}
+			if err := storage.WriteKeyFile(p, k); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "key written to %s\nBACK IT UP: files encrypted with it cannot be recovered without it.\n", p)
+			return nil
+		},
+	}
 
 	putCmd := &cobra.Command{
 		Use:   "put <local-file> [remote-name]",
@@ -70,7 +126,11 @@ func init() {
 			if err := c.SaveIndex(indexPath); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s (%d bytes, %d chunks)\n", remote, fi.Size, len(fi.Chunks))
+			note := ""
+			if len(fi.Chunks) > 0 && fi.Chunks[0].Ref.Enc != "" {
+				note = ", encrypted"
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "uploaded %s (%d bytes, %d chunks%s)\n", remote, fi.Size, len(fi.Chunks), note)
 			return nil
 		},
 	}
@@ -137,5 +197,5 @@ func init() {
 	}
 	mountCmd.Flags().BoolVar(&debugFuse, "debug", false, "enable FUSE debug logging")
 
-	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd)
+	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd)
 }
