@@ -12,6 +12,16 @@ import (
 
 // mountForTest mounts a controller backed by a mock store in a temp dir.
 // The test is skipped when the environment cannot mount FUSE filesystems.
+// skipOrFailNoFuse skips when FUSE cannot be mounted, unless TAAS_REQUIRE_FUSE
+// is set (CI), where a silent skip would hide broken coverage.
+func skipOrFailNoFuse(t *testing.T, err error) {
+	t.Helper()
+	if os.Getenv("TAAS_REQUIRE_FUSE") != "" {
+		t.Fatalf("FUSE required but not available: %v", err)
+	}
+	t.Skipf("FUSE not available: %v", err)
+}
+
 func mountForTest(t *testing.T, chunk int64) (string, *FileController, *storage.MockRemoteStorage) {
 	t.Helper()
 	mock := storage.NewMockRemoteStorage()
@@ -19,7 +29,7 @@ func mountForTest(t *testing.T, chunk int64) (string, *FileController, *storage.
 	mnt := t.TempDir()
 	srv, err := MountServer(mnt, c, os.Getenv("TAAS_FUSE_DEBUG") != "")
 	if err != nil {
-		t.Skipf("FUSE not available: %v", err)
+		skipOrFailNoFuse(t, err)
 	}
 	t.Cleanup(func() { _ = srv.Unmount() })
 	return mnt, c, mock
@@ -199,7 +209,7 @@ func TestFuseChangesPersistToIndex(t *testing.T) {
 	mnt := t.TempDir()
 	srv, err := MountServer(mnt, c, false)
 	if err != nil {
-		t.Skipf("FUSE not available: %v", err)
+		skipOrFailNoFuse(t, err)
 	}
 	_ = os.Mkdir(filepath.Join(mnt, "empty"), 0755)
 	_ = os.WriteFile(filepath.Join(mnt, "keep.txt"), []byte("persist me"), 0644)
