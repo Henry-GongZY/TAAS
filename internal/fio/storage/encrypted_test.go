@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -193,8 +194,10 @@ func TestKeyFile(t *testing.T) {
 	if err := WriteKeyFile(p, k); err != nil {
 		t.Fatal(err)
 	}
-	if st, _ := os.Stat(p); st.Mode().Perm() != 0600 {
-		t.Fatalf("mode %o", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		if st, _ := os.Stat(p); st.Mode().Perm() != 0600 {
+			t.Fatalf("mode %o", st.Mode().Perm())
+		}
 	}
 	if got, err := LoadKeyFile(p); err != nil || !bytes.Equal(got, k) {
 		t.Fatalf("load: %v", err)
@@ -205,9 +208,11 @@ func TestKeyFile(t *testing.T) {
 	if got, _ := LoadKeyFile(p); !bytes.Equal(got, k) {
 		t.Fatal("existing key was modified")
 	}
-	_ = os.Chmod(p, 0644)
-	if _, err := LoadKeyFile(p); err == nil || !strings.Contains(err.Error(), "chmod 600") {
-		t.Fatalf("permissive key file accepted: %v", err)
+	if runtime.GOOS != "windows" {
+		_ = os.Chmod(p, 0644)
+		if _, err := LoadKeyFile(p); err == nil || !strings.Contains(err.Error(), "chmod 600") {
+			t.Fatalf("permissive key file accepted: %v", err)
+		}
 	}
 	if _, err := LoadKeyFile(filepath.Join(dir, "missing")); err == nil {
 		t.Fatal("missing key file must fail")

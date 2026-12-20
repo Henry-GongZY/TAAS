@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"strings"
 )
 
@@ -172,7 +173,7 @@ func LoadKeyFile(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if st.Mode().Perm()&0077 != 0 {
+	if runtime.GOOS != "windows" && st.Mode().Perm()&0077 != 0 {
 		return nil, fmt.Errorf("key file %s is accessible by other users (mode %o); run: chmod 600 %s", path, st.Mode().Perm(), path)
 	}
 	data, err := os.ReadFile(path)

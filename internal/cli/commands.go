@@ -29,7 +29,16 @@ var (
 	serveDemo   bool
 
 	// newStorage builds the remote backend; tests replace it with a mock.
+	// When TAAS_TG_SESSION is set (or TAAS_TG_BACKEND=mtproto), it uses the
+	// MTProto backend with a Telethon .session file; otherwise Bot API is used.
 	newStorage = func() (storage.RemoteStorage, error) {
+		if strings.TrimSpace(getenv("TAAS_TG_SESSION")) != "" || strings.EqualFold(strings.TrimSpace(getenv("TAAS_TG_BACKEND")), "mtproto") {
+			cfg, err := storage.MTProtoConfigFromEnv()
+			if err != nil {
+				return nil, err
+			}
+			return storage.NewMTProtoStorage(cfg)
+		}
 		cfg, err := storage.TelegramConfigFromEnv()
 		if err != nil {
 			return nil, err
@@ -246,7 +255,34 @@ func init() {
 	serveCmd.Flags().StringVar(&serveWebDir, "web-dir", "web/dist", "directory containing built frontend assets")
 	serveCmd.Flags().BoolVar(&serveDemo, "demo", false, "run with in-memory mock storage and sample files")
 
-	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd, serveCmd)
+	whoamiCmd := &cobra.Command{
+		Use:   "whoami",
+		Short: "Verify MTProto login using a Telethon .session file",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := storage.MTProtoConfigFromEnv()
+			if err != nil {
+				return err
+			}
+			st, err := storage.NewMTProtoStorage(cfg)
+			if err != nil {
+				return err
+			}
+			id, err := st.WhoAmI(cmd.Context())
+			if err != nil {
+				return err
+			}
+			name := strings.TrimSpace(id.FirstName + " " + id.LastName)
+			if id.Username != "" {
+				fmt.Fprintf(cmd.OutOrStdout(), "logged in as %s (@%s, id=%d)\n", name, id.Username, id.ID)
+			} else {
+				fmt.Fprintf(cmd.OutOrStdout(), "logged in as %s (id=%d)\n", name, id.ID)
+			}
+			return nil
+		},
+	}
+
+	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd, serveCmd, whoamiCmd)
 }
 
 func newDemoController() (*fio.FileController, server.Options) {
