@@ -1,0 +1,114 @@
+package fio
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+// SaveIndex atomically writes the file index (name -> chunk map) to path.
+// The file is created with mode 0600 because it describes private data.
+func (c *FileController) SaveIndex(path string) error {
+	c.mu.RLock()
+	data, err := json.MarshalIndent(c.fileDB, "", "  ")
+	c.mu.RUnlock()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".index-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name()) // no-op after a successful rename
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+// LoadIndex replaces the in-memory index with the one stored at path.
+// A missing file is treated as an empty index.
+func (c *FileController) LoadIndex(path string) error {
+	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	db := make(map[string]*FileInfo)
+	if err := json.Unmarshal(data, &db); err != nil {
+		return fmt.Errorf("parse index %s: %w", path, err)
+	}
+	c.mu.Lock()
+	c.fileDB = db
+	c.mu.Unlock()
+	return nil
+}
+
+// List returns the recorded files sorted by name.
+func (c *FileController) List() []*FileInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make([]*FileInfo, 0, len(c.fileDB))
+	for _, fi := range c.fileDB {
+		out = append(out, fi)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out
+}
+
+// Tree builds a directory tree from the index; "/" in a remote name creates directories.
+func (c *FileController) Tree() *DirTree {
+	root := FileInfo{IsDir: true, ModTime: time.Now()}
+	for _, fi := range c.List() {
+		parts := strings.Split(strings.Trim(fi.Name, "/"), "/")
+		cur := &root
+		ok := true
+		for _, dir := range parts[:len(parts)-1] {
+			next := childByName(cur, dir)
+			if next == nil {
+				cur.Children = append(cur.Children, FileInfo{Name: dir, IsDir: true, ModTime: fi.ModTime})
+				next = &cur.Children[len(cur.Children)-1]
+			}
+			if !next.IsDir { // a file already occupies this path component
+				ok = false
+				break
+			}
+			cur = next
+		}
+		last := parts[len(parts)-1]
+		if !ok || last == "" || childByName(cur, last) != nil {
+			continue
+		}
+		f := *fi
+		f.Name = last
+		cur.Children = append(cur.Children, f)
+	}
+	return &DirTree{Root: root}
+}
+
+func childByName(n *FileInfo, name string) *FileInfo {
+	for i := range n.Children {
+		if n.Children[i].Name == name {
+			return &n.Children[i]
+		}
+	}
+	return nil
+}
