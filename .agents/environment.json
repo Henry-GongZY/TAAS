@@ -1,0 +1,3 @@
+{
+  "install": "go mod download && { command -v fusermount3 >/dev/null 2>&1 || sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y fuse3 || echo 'warning: fuse3 not installed; taas mount and the FUSE tests need it'; } && go build ./..."
+}
