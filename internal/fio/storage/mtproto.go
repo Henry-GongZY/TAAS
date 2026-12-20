@@ -237,37 +237,61 @@ func (s *MTProtoStorage) resolvePeer(ctx context.Context, api *tg.Client) (tg.In
 		wantChannelID, _ = strconv.ParseInt(strings.TrimPrefix(chat, "-100"), 10, 64)
 	}
 
-	dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
-		Limit: 100,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("mtproto get dialogs: %w", err)
-	}
-	var chats []tg.ChatClass
-	var users []tg.UserClass
-	switch d := dialogs.(type) {
-	case *tg.MessagesDialogs:
-		chats, users = d.Chats, d.Users
-	case *tg.MessagesDialogsSlice:
-		chats, users = d.Chats, d.Users
-	}
-
-	for _, c := range chats {
-		switch ch := c.(type) {
-		case *tg.Channel:
-			if ch.ID == wantChannelID || ch.ID == targetID || -ch.ID == targetID {
-				ic := &tg.InputChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
-				return &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}, ic, nil
+	// Fast path for basic groups (negative ID without -100 prefix):
+	// MessagesGetChats finds them regardless of dialog pagination or folder.
+	if targetID < 0 && !strings.HasPrefix(chat, "-100") {
+		if res, err := api.MessagesGetChats(ctx, []int64{-targetID}); err == nil {
+			var chats []tg.ChatClass
+			switch r := res.(type) {
+			case *tg.MessagesChats:
+				chats = r.Chats
+			case *tg.MessagesChatsSlice:
+				chats = r.Chats
 			}
-		case *tg.Chat:
-			if ch.ID == targetID || -ch.ID == targetID {
-				return &tg.InputPeerChat{ChatID: ch.ID}, nil, nil
+			for _, c := range chats {
+				if ch, ok := c.(*tg.Chat); ok && ch.ID == -targetID {
+					return &tg.InputPeerChat{ChatID: ch.ID}, nil, nil
+				}
 			}
 		}
 	}
-	for _, u := range users {
-		if usr, ok := u.(*tg.User); ok && usr.ID == targetID {
-			return &tg.InputPeerUser{UserID: usr.ID, AccessHash: usr.AccessHash}, nil, nil
+
+	// Search both active (0) and archived (1) dialog folders.
+	for _, folderID := range []int{0, 1} {
+		dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+			FolderID:   folderID,
+			OffsetPeer: &tg.InputPeerEmpty{},
+			Limit:      100,
+		})
+		if err != nil {
+			return nil, nil, fmt.Errorf("mtproto get dialogs: %w", err)
+		}
+		var chats []tg.ChatClass
+		var users []tg.UserClass
+		switch d := dialogs.(type) {
+		case *tg.MessagesDialogs:
+			chats, users = d.Chats, d.Users
+		case *tg.MessagesDialogsSlice:
+			chats, users = d.Chats, d.Users
+		}
+
+		for _, c := range chats {
+			switch ch := c.(type) {
+			case *tg.Channel:
+				if ch.ID == wantChannelID || ch.ID == targetID || -ch.ID == targetID {
+					ic := &tg.InputChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}
+					return &tg.InputPeerChannel{ChannelID: ch.ID, AccessHash: ch.AccessHash}, ic, nil
+				}
+			case *tg.Chat:
+				if ch.ID == targetID || -ch.ID == targetID {
+					return &tg.InputPeerChat{ChatID: ch.ID}, nil, nil
+				}
+			}
+		}
+		for _, u := range users {
+			if usr, ok := u.(*tg.User); ok && usr.ID == targetID {
+				return &tg.InputPeerUser{UserID: usr.ID, AccessHash: usr.AccessHash}, nil, nil
+			}
 		}
 	}
 	return nil, nil, fmt.Errorf("mtproto: chat_id %q not found in dialogs", chat)
