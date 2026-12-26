@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio"
@@ -142,6 +143,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			fi, err := c.UploadFile(cmd.Context(), args[0], remote)
 			if err != nil {
 				return err
@@ -167,6 +169,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			return c.DownloadFile(cmd.Context(), args[0], args[1])
 		},
 	}
@@ -180,6 +183,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			for _, fi := range c.List() {
 				fmt.Fprintf(cmd.OutOrStdout(), "%10d  %s\n", fi.Size, fi.Name)
 			}
@@ -196,6 +200,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			delErr := c.DeleteFile(cmd.Context(), args[0])
 			// persist even on partial failure: the entry is already gone from the index
 			if err := c.SaveIndex(indexPath); err != nil {
@@ -214,6 +219,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer c.Close()
 			c.SetIndexPath(indexPath) // persist every change made through the mount
 			return fio.Mount(args[0], c, debugFuse)
 		},
@@ -239,12 +245,23 @@ func init() {
 					return err
 				}
 				c.SetIndexPath(indexPath)
+				backend := "bot-api"
+				chatID := strings.TrimSpace(getenv("TAAS_TG_CHAT_ID"))
+				if strings.TrimSpace(getenv("TAAS_TG_SESSION")) != "" || strings.EqualFold(strings.TrimSpace(getenv("TAAS_TG_BACKEND")), "mtproto") {
+					backend = "mtproto"
+					if chatID == "" {
+						chatID = "me"
+					}
+				}
 				opts = server.Options{
 					ChunkSize: chunkSize,
 					Encrypt:   cs.Encrypt,
 					HasKey:    len(cs.Key) > 0,
+					Backend:   backend,
+					ChatID:    chatID,
 				}
 			}
+			defer c.Close()
 			opts.WebDir = serveWebDir
 			srv := server.New(c, opts)
 			fmt.Fprintf(cmd.OutOrStdout(), "TAAS web server listening on http://%s (demo=%v)\n", serveAddr, serveDemo)
@@ -268,6 +285,7 @@ func init() {
 			if err != nil {
 				return err
 			}
+			defer st.Close()
 			id, err := st.WhoAmI(cmd.Context())
 			if err != nil {
 				return err
@@ -282,7 +300,38 @@ func init() {
 		},
 	}
 
-	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd, serveCmd, whoamiCmd)
+	chatsCmd := &cobra.Command{
+		Use:   "chats",
+		Short: "List Telegram chats/channels accessible via MTProto session",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cfg, err := storage.MTProtoConfigFromEnv()
+			if err != nil {
+				return err
+			}
+			st, err := storage.NewMTProtoStorage(cfg)
+			if err != nil {
+				return err
+			}
+			defer st.Close()
+			chats, err := st.ListChats(cmd.Context())
+			if err != nil {
+				return err
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 2, 2, ' ', 0)
+			fmt.Fprintln(tw, "CHAT_ID\tTYPE\tFOLDER\tTITLE")
+			for _, ch := range chats {
+				folder := "active"
+				if ch.Archived {
+					folder = "archived"
+				}
+				fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", ch.ID, ch.Type, folder, ch.Title)
+			}
+			return tw.Flush()
+		},
+	}
+
+	RootCmd.AddCommand(putCmd, getCmd, lsCmd, rmCmd, mountCmd, keygenCmd, serveCmd, whoamiCmd, chatsCmd)
 }
 
 func newDemoController() (*fio.FileController, server.Options) {
@@ -306,5 +355,7 @@ func newDemoController() (*fio.FileController, server.Options) {
 		Encrypt:   true,
 		HasKey:    true,
 		Demo:      true,
+		Backend:   "demo",
+		ChatID:    "in-memory",
 	}
 }

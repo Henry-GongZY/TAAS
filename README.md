@@ -21,11 +21,11 @@
 
 - **Dual Telegram Backends**
   - **Bot API** — simple setup with a bot token and private group/channel (19 MB default chunks, below the 20 MB Bot API download limit, with rate limiting and `retry_after` backoff).
-  - **MTProto (Telethon `.session`)** — pure Go via [`gotd/td`](https://github.com/gotd/td) + read-only SQLite loading (no CGO). Supports **Saved Messages (`me`)**, basic/supergroups, archived chats, SOCKS5 proxies, and chunks well beyond the 20 MB Bot API ceiling.
+  - **MTProto (Telethon `.session`)** — pure Go via [`gotd/td`](https://github.com/gotd/td) + read-only SQLite loading (no CGO). Reuses a persistent connection with automatic `FLOOD_WAIT` retry, supports **Saved Messages (`me`)**, basic/supergroups, archived chats, `socks5://` / `http://` proxies, and chunks well beyond the 20 MB Bot API ceiling.
 - **Chunked & Verified Storage** — splits files into fixed-size chunks with per-chunk MD5 integrity verification and an in-memory LRU cache.
 - **Optional Client-Side Encryption** — AES-256-GCM with a fresh random 96-bit nonce per chunk (`TAS1` envelope). Encryption state is recorded per chunk so toggling encryption is always safe.
 - **Three Interfaces**
-  - **CLI** — `put`, `get`, `ls`, `rm`, `keygen`, `whoami`.
+  - **CLI** — `put`, `get`, `ls`, `rm`, `keygen`, `whoami`, `chats`.
   - **FUSE Filesystem** — read/write mount on POSIX systems (`fuse3`), buffering writes locally and uploading on close.
   - **Web Console & REST API** — modern React + TypeScript + MUI v7 frontend served directly by `taas serve`, including a zero-config `--demo` mode.
 
@@ -79,9 +79,10 @@ export TAAS_TG_SESSION=/path/to/tg.session
 export TAAS_TG_API_ID=<api_id>
 export TAAS_TG_API_HASH=<api_hash>
 export TAAS_TG_CHAT_ID=me                        # "me" (Saved Messages) or group/channel ID
-export TAAS_TG_PROXY=socks5://127.0.0.1:1080     # optional (falls back to ALL_PROXY / HTTPS_PROXY / HTTP_PROXY)
+export TAAS_TG_PROXY=socks5://127.0.0.1:1080     # optional: socks5:// or http:// (falls back to ALL_PROXY / HTTPS_PROXY / HTTP_PROXY)
 
 taas whoami                                      # verify login without uploading anything
+taas chats                                       # list accessible groups/channels and IDs (including archived)
 ```
 
 > When `TAAS_TG_SESSION` or `TAAS_TG_BACKEND=mtproto` is set, TAAS automatically selects the MTProto backend; otherwise it uses the Bot API backend.
@@ -96,6 +97,7 @@ taas ls                                 # list stored files
 taas get docs/report.pdf ./copy.pdf     # download and verify checksums
 taas rm docs/report.pdf                 # delete remote chunks and index entry
 taas whoami                             # verify MTProto session login
+taas chats                              # list accessible MTProto chats/channels and IDs
 taas mount ~/telegram                   # mount read/write FUSE filesystem (Linux/macOS)
 taas serve --addr 127.0.0.1:8080        # start local REST API + Web UI
 ```
@@ -141,7 +143,7 @@ Configure it via any source below (later sources override earlier ones):
 | `TAAS_TG_SESSION` | MTProto | Path to Telethon SQLite `.session` file (read-only) |
 | `TAAS_TG_API_ID` | MTProto | Telegram `api_id` (fallback: `TG_API_ID`, `TELEGRAM_API_ID`) |
 | `TAAS_TG_API_HASH` | MTProto | Telegram `api_hash` (fallback: `TG_API_HASH`, `TELEGRAM_API_HASH`) |
-| `TAAS_TG_PROXY` | MTProto | Optional `socks5://host:port` proxy URL |
+| `TAAS_TG_PROXY` | MTProto | Optional `socks5://host:port` or `http://host:port` proxy URL |
 | `TAAS_ENCRYPT` | All | Enable/disable encrypting new chunks (`1`/`true`/`0`/`false`) |
 | `TAAS_KEY_FILE` | All | Path to hex-encoded 32-byte encryption key file |
 | `TAAS_ENCRYPTION_KEY` | All | 64-character hex encryption key directly |

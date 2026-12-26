@@ -98,6 +98,14 @@ func (c *FileController) SetIndexPath(p string) {
 	c.persistMu.Unlock()
 }
 
+// Close closes the underlying remote storage if it implements io.Closer.
+func (c *FileController) Close() error {
+	if cl, ok := c.remoteStorage.(io.Closer); ok {
+		return cl.Close()
+	}
+	return nil
+}
+
 // persist saves the index if auto-saving is enabled. Holding persistMu while
 // snapshotting guarantees the last writer always saves the newest state.
 func (c *FileController) persist() error {

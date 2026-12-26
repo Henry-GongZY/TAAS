@@ -1,27 +1,33 @@
 package storage
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/md5"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"github.com/gotd/td/bin"
 	"github.com/gotd/td/telegram"
 	"github.com/gotd/td/telegram/dcs"
 	"github.com/gotd/td/telegram/downloader"
 	"github.com/gotd/td/telegram/uploader"
 	"github.com/gotd/td/tg"
+	"github.com/gotd/td/tgerr"
 	"golang.org/x/net/proxy"
 )
 
@@ -40,8 +46,9 @@ type MTProtoConfig struct {
 	AppID       int    // Telegram API ID (api_id)
 	AppHash     string // Telegram API Hash (api_hash)
 	ChatID      string // "" or "me" for Saved Messages, or numeric peer/channel ID
-	Proxy       string // optional socks5://host:port proxy URL
+	Proxy       string // optional socks5:// or http:// proxy URL
 	Timeout     time.Duration
+	MaxRetries  int // FLOOD_WAIT retries; defaults to 5 when <= 0
 }
 
 // MTProtoConfigFromEnv reads MTProto configuration from environment variables.
@@ -102,9 +109,20 @@ func firstNonEmptyEnv(keys ...string) string {
 // Messages ("me") and files well above the 20 MB Bot API download limit.
 type MTProtoStorage struct {
 	cfg MTProtoConfig
+
+	mu       sync.Mutex
+	api      *tg.Client
+	cancel   context.CancelFunc
+	done     chan struct{}
+	peer     tg.InputPeerClass
+	channel  *tg.InputChannel
+	peerDone bool
 }
 
-var _ RemoteStorage = (*MTProtoStorage)(nil)
+var (
+	_ RemoteStorage = (*MTProtoStorage)(nil)
+	_ io.Closer     = (*MTProtoStorage)(nil)
+)
 
 // NewMTProtoStorage validates cfg and verifies the session file can be parsed.
 func NewMTProtoStorage(cfg MTProtoConfig) (*MTProtoStorage, error) {
@@ -113,6 +131,9 @@ func NewMTProtoStorage(cfg MTProtoConfig) (*MTProtoStorage, error) {
 	}
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 5 * time.Minute
+	}
+	if cfg.MaxRetries <= 0 {
+		cfg.MaxRetries = 5
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -124,33 +145,253 @@ func NewMTProtoStorage(cfg MTProtoConfig) (*MTProtoStorage, error) {
 	return &MTProtoStorage{cfg: cfg}, nil
 }
 
-// withClient connects using the read-only in-memory copy of the Telethon session.
-func (s *MTProtoStorage) withClient(ctx context.Context, fn func(ctx context.Context, api *tg.Client) error) error {
+// floodWaitMiddleware retries RPC calls automatically when Telegram replies
+// with a FLOOD_WAIT error, waiting the requested duration plus a small buffer.
+func floodWaitMiddleware(maxRetries int) telegram.MiddlewareFunc {
+	if maxRetries < 0 {
+		maxRetries = 0
+	}
+	return func(next tg.Invoker) telegram.InvokeFunc {
+		return func(ctx context.Context, input bin.Encoder, output bin.Decoder) error {
+			for attempt := 0; ; attempt++ {
+				err := next.Invoke(ctx, input, output)
+				if err == nil {
+					return nil
+				}
+				wait, ok := tgerr.AsFloodWait(err)
+				if !ok || attempt >= maxRetries {
+					return err
+				}
+				if serr := sleepCtx(ctx, wait+200*time.Millisecond); serr != nil {
+					return serr
+				}
+			}
+		}
+	}
+}
+
+func isClosed(ch <-chan struct{}) bool {
+	if ch == nil {
+		return true
+	}
+	select {
+	case <-ch:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *MTProtoStorage) getClient(ctx context.Context) (*tg.Client, chan struct{}, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.api != nil && !isClosed(s.done) {
+		return s.api, s.done, nil
+	}
+	// Clear any dead connection state.
+	s.api = nil
+	s.cancel = nil
+	s.done = nil
+	s.peer = nil
+	s.channel = nil
+	s.peerDone = false
+
 	mem, err := loadSessionIntoMemory(ctx, s.cfg.SessionFile)
 	if err != nil {
-		return err
+		return nil, nil, err
 	}
 	opts := telegram.Options{
 		SessionStorage: mem,
+		Middlewares:    []telegram.Middleware{floodWaitMiddleware(s.cfg.MaxRetries)},
 	}
 	if strings.TrimSpace(s.cfg.Proxy) != "" {
 		dial, err := makeProxyDialer(s.cfg.Proxy)
 		if err != nil {
-			return err
+			return nil, nil, err
 		}
 		opts.Resolver = dcs.Plain(dcs.PlainOptions{Dial: dial})
 	}
 	client := telegram.NewClient(s.cfg.AppID, s.cfg.AppHash, opts)
-	return client.Run(ctx, func(ctx context.Context) error {
-		status, err := client.Auth().Status(ctx)
+
+	connCtx, connCancel := context.WithCancel(context.Background())
+	ready := make(chan struct{})
+	done := make(chan struct{})
+	var initErr error
+
+	go func() {
+		defer close(done)
+		readyClosed := false
+		err := client.Run(connCtx, func(runCtx context.Context) error {
+			status, err := client.Auth().Status(runCtx)
+			if err != nil {
+				initErr = fmt.Errorf("mtproto auth status: %w", err)
+				return initErr
+			}
+			if !status.Authorized {
+				initErr = errors.New("mtproto: session is not authorized")
+				return initErr
+			}
+			readyClosed = true
+			close(ready)
+			<-runCtx.Done()
+			return nil
+		})
+		if err != nil && !readyClosed && initErr == nil {
+			initErr = err
+		}
+	}()
+
+	select {
+	case <-ready:
+		s.api = client.API()
+		s.cancel = connCancel
+		s.done = done
+		s.peer = nil
+		s.channel = nil
+		s.peerDone = false
+		return s.api, s.done, nil
+	case <-done:
+		connCancel()
+		if initErr == nil {
+			initErr = errors.New("mtproto: connection closed before ready")
+		}
+		return nil, nil, initErr
+	case <-ctx.Done():
+		connCancel()
+		<-done
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (s *MTProtoStorage) resetIfSame(done chan struct{}) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done == done {
+		s.api = nil
+		s.cancel = nil
+		s.done = nil
+		s.peer = nil
+		s.channel = nil
+		s.peerDone = false
+	}
+}
+
+// withClient reuses a persistent MTProto client, reconnecting once if the
+// underlying connection dropped while running fn.
+func (s *MTProtoStorage) withClient(ctx context.Context, fn func(ctx context.Context, api *tg.Client) error) error {
+	api, done, err := s.getClient(ctx)
+	if err != nil {
+		return err
+	}
+	err = fn(ctx, api)
+	if err != nil && ctx.Err() == nil && isClosed(done) {
+		s.resetIfSame(done)
+		api, _, err = s.getClient(ctx)
 		if err != nil {
-			return fmt.Errorf("mtproto auth status: %w", err)
+			return err
 		}
-		if !status.Authorized {
-			return errors.New("mtproto: session is not authorized")
-		}
-		return fn(ctx, client.API())
-	})
+		return fn(ctx, api)
+	}
+	return err
+}
+
+// Close shuts down the persistent MTProto connection if one is open.
+func (s *MTProtoStorage) Close() error {
+	s.mu.Lock()
+	cancel := s.cancel
+	done := s.done
+	s.api = nil
+	s.cancel = nil
+	s.done = nil
+	s.peer = nil
+	s.channel = nil
+	s.peerDone = false
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+	return nil
+}
+
+func (s *MTProtoStorage) resolvePeerCached(ctx context.Context, api *tg.Client) (tg.InputPeerClass, *tg.InputChannel, error) {
+	s.mu.Lock()
+	if s.peerDone {
+		p, ch := s.peer, s.channel
+		s.mu.Unlock()
+		return p, ch, nil
+	}
+	s.mu.Unlock()
+
+	p, ch, err := s.resolvePeer(ctx, api)
+	if err != nil {
+		return nil, nil, err
+	}
+	s.mu.Lock()
+	s.peer = p
+	s.channel = ch
+	s.peerDone = true
+	s.mu.Unlock()
+	return p, ch, nil
+}
+
+type bufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *bufferedConn) Read(p []byte) (int, error) {
+	return c.r.Read(p)
+}
+
+func dialHTTPConnect(ctx context.Context, proxyHost, authHeader, _, targetAddr string) (net.Conn, error) {
+	conn, err := (&net.Dialer{Timeout: 15 * time.Second}).DialContext(ctx, "tcp", proxyHost)
+	if err != nil {
+		return nil, fmt.Errorf("mtproto http proxy dial: %w", err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	if dl, ok := ctx.Deadline(); ok && dl.Before(deadline) {
+		deadline = dl
+	}
+	_ = conn.SetDeadline(deadline)
+
+	var req strings.Builder
+	req.WriteString("CONNECT ")
+	req.WriteString(targetAddr)
+	req.WriteString(" HTTP/1.1\r\nHost: ")
+	req.WriteString(targetAddr)
+	req.WriteString("\r\n")
+	if authHeader != "" {
+		req.WriteString("Proxy-Authorization: ")
+		req.WriteString(authHeader)
+		req.WriteString("\r\n")
+	}
+	req.WriteString("\r\n")
+	if _, err := io.WriteString(conn, req.String()); err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("mtproto http proxy write: %w", err)
+	}
+
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		conn.Close()
+		return nil, fmt.Errorf("mtproto http proxy read: %w", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		conn.Close()
+		return nil, fmt.Errorf("mtproto http proxy: CONNECT %s failed: %s", targetAddr, resp.Status)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	if br.Buffered() > 0 {
+		return &bufferedConn{Conn: conn, r: br}, nil
+	}
+	return conn, nil
 }
 
 func makeProxyDialer(raw string) (dcs.DialFunc, error) {
@@ -181,9 +422,97 @@ func makeProxyDialer(raw string) (dcs.DialFunc, error) {
 		return func(ctx context.Context, network, addr string) (net.Conn, error) {
 			return d.Dial(network, addr)
 		}, nil
+	case "http":
+		var authHeader string
+		if u.User != nil {
+			pw, _ := u.User.Password()
+			creds := base64.StdEncoding.EncodeToString([]byte(u.User.Username() + ":" + pw))
+			authHeader = "Basic " + creds
+		}
+		host := u.Host
+		return func(ctx context.Context, network, addr string) (net.Conn, error) {
+			return dialHTTPConnect(ctx, host, authHeader, network, addr)
+		}, nil
 	default:
-		return nil, fmt.Errorf("mtproto proxy: unsupported scheme %q (use socks5://host:port)", u.Scheme)
+		return nil, fmt.Errorf("mtproto proxy: unsupported scheme %q (use socks5:// or http://)", u.Scheme)
 	}
+}
+
+// ChatSummary describes a Telegram destination usable as TAAS_TG_CHAT_ID.
+type ChatSummary struct {
+	ID       string `json:"id"`
+	Title    string `json:"title"`
+	Type     string `json:"type"`
+	Archived bool   `json:"archived"`
+}
+
+// ListChats returns Saved Messages plus groups and channels from active and
+// archived dialog folders.
+func (s *MTProtoStorage) ListChats(ctx context.Context) ([]ChatSummary, error) {
+	out := []ChatSummary{
+		{ID: "me", Title: "Saved Messages", Type: "self", Archived: false},
+	}
+	err := s.withClient(ctx, func(ctx context.Context, api *tg.Client) error {
+		seen := map[string]bool{"me": true}
+		for _, folderID := range []int{0, 1} {
+			dialogs, err := api.MessagesGetDialogs(ctx, &tg.MessagesGetDialogsRequest{
+				FolderID:   folderID,
+				OffsetPeer: &tg.InputPeerEmpty{},
+				Limit:      100,
+			})
+			if err != nil {
+				return fmt.Errorf("mtproto get dialogs: %w", err)
+			}
+			var chats []tg.ChatClass
+			switch d := dialogs.(type) {
+			case *tg.MessagesDialogs:
+				chats = d.Chats
+			case *tg.MessagesDialogsSlice:
+				chats = d.Chats
+			}
+			archived := folderID == 1
+			for _, c := range chats {
+				switch ch := c.(type) {
+				case *tg.Channel:
+					id := fmt.Sprintf("-100%d", ch.ID)
+					if seen[id] {
+						continue
+					}
+					seen[id] = true
+					typ := "supergroup"
+					if ch.Broadcast {
+						typ = "channel"
+					}
+					out = append(out, ChatSummary{
+						ID:       id,
+						Title:    ch.Title,
+						Type:     typ,
+						Archived: archived,
+					})
+				case *tg.Chat:
+					if ch.Deactivated || ch.MigratedTo != nil {
+						continue
+					}
+					id := fmt.Sprintf("-%d", ch.ID)
+					if seen[id] {
+						continue
+					}
+					seen[id] = true
+					out = append(out, ChatSummary{
+						ID:       id,
+						Title:    ch.Title,
+						Type:     "group",
+						Archived: archived,
+					})
+				}
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // Identity describes the authenticated Telegram account for a session.
@@ -371,7 +700,7 @@ func (s *MTProtoStorage) UploadChunk(ctx context.Context, chunkName string, chun
 
 	var msgID int
 	err = s.withClient(ctx, func(ctx context.Context, api *tg.Client) error {
-		peer, _, err := s.resolvePeer(ctx, api)
+		peer, _, err := s.resolvePeerCached(ctx, api)
 		if err != nil {
 			return err
 		}
@@ -416,7 +745,7 @@ func (s *MTProtoStorage) DownloadChunk(ctx context.Context, ref ChunkRef) (io.Re
 	}
 	var buf bytes.Buffer
 	err = s.withClient(ctx, func(ctx context.Context, api *tg.Client) error {
-		_, ch, err := s.resolvePeer(ctx, api)
+		_, ch, err := s.resolvePeerCached(ctx, api)
 		if err != nil {
 			return err
 		}
@@ -476,7 +805,7 @@ func (s *MTProtoStorage) DeleteChunk(ctx context.Context, ref ChunkRef) error {
 		return err
 	}
 	return s.withClient(ctx, func(ctx context.Context, api *tg.Client) error {
-		_, ch, err := s.resolvePeer(ctx, api)
+		_, ch, err := s.resolvePeerCached(ctx, api)
 		if err != nil {
 			return err
 		}

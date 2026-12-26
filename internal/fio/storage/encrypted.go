@@ -134,6 +134,14 @@ func (e *EncryptedStorage) DeleteChunk(ctx context.Context, ref ChunkRef) error 
 	return e.inner.DeleteChunk(ctx, ref)
 }
 
+// Close closes the underlying storage if it implements io.Closer.
+func (e *EncryptedStorage) Close() error {
+	if c, ok := e.inner.(io.Closer); ok {
+		return c.Close()
+	}
+	return nil
+}
+
 // GenerateKey returns a fresh random key.
 func GenerateKey() ([]byte, error) {
 	k := make([]byte, KeySize)

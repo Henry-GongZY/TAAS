@@ -22,7 +22,7 @@ func newTestServer(t *testing.T, webDir string) (*Server, *fio.FileController) {
 	t.Helper()
 	mock := storage.NewMockRemoteStorage()
 	c := fio.NewFileController(4, mock)
-	s := New(c, Options{WebDir: webDir, ChunkSize: 4, Encrypt: false, HasKey: false})
+	s := New(c, Options{WebDir: webDir, ChunkSize: 4, Encrypt: false, HasKey: false, Backend: "mtproto", ChatID: "me"})
 	return s, c
 }
 
@@ -60,7 +60,7 @@ func TestStatusAndCRUD(t *testing.T) {
 	var st statusResponse
 	_ = json.NewDecoder(res.Body).Decode(&st)
 	res.Body.Close()
-	if st.FileCount != 1 || st.TotalSize != 11 || st.ChunkCount != 3 {
+	if st.FileCount != 1 || st.TotalSize != 11 || st.ChunkCount != 3 || st.Backend != "mtproto" || st.ChatID != "me" {
 		t.Fatalf("unexpected status: %+v", st)
 	}
 
