@@ -7,6 +7,8 @@ export interface StatusResponse {
   encryptNew: boolean;
   hasKey: boolean;
   demo: boolean;
+  backend?: string;
+  chatId?: string;
 }
 
 export interface FileEntry {

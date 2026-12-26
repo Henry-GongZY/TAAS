@@ -24,6 +24,8 @@ type Options struct {
 	Encrypt   bool
 	HasKey    bool
 	Demo      bool
+	Backend   string // "mtproto", "bot-api", or "demo"
+	ChatID    string // target chat/channel ID or "me"
 }
 
 // Server exposes FileController operations as a JSON REST API and optionally
@@ -65,14 +67,16 @@ func (s *Server) routes() {
 }
 
 type statusResponse struct {
-	FileCount      int   `json:"fileCount"`
-	TotalSize      int64 `json:"totalSize"`
-	ChunkCount     int   `json:"chunkCount"`
-	EncryptedFiles int   `json:"encryptedFiles"`
-	ChunkSize      int64 `json:"chunkSize"`
-	EncryptNew     bool  `json:"encryptNew"`
-	HasKey         bool  `json:"hasKey"`
-	Demo           bool  `json:"demo"`
+	FileCount      int    `json:"fileCount"`
+	TotalSize      int64  `json:"totalSize"`
+	ChunkCount     int    `json:"chunkCount"`
+	EncryptedFiles int    `json:"encryptedFiles"`
+	ChunkSize      int64  `json:"chunkSize"`
+	EncryptNew     bool   `json:"encryptNew"`
+	HasKey         bool   `json:"hasKey"`
+	Demo           bool   `json:"demo"`
+	Backend        string `json:"backend,omitempty"`
+	ChatID         string `json:"chatId,omitempty"`
 }
 
 type entryResponse struct {
@@ -144,6 +148,8 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		EncryptNew: s.opts.Encrypt,
 		HasKey:     s.opts.HasKey,
 		Demo:       s.opts.Demo,
+		Backend:    s.opts.Backend,
+		ChatID:     s.opts.ChatID,
 	}
 	for _, fi := range files {
 		resp.TotalSize += fi.Size

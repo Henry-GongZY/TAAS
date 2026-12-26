@@ -146,9 +146,13 @@ func (n *Node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 			}
 		} else if hs := n.openHandles(); len(hs) > 0 {
 			// truncate(2) / open(O_TRUNC) arrives without a handle: apply it to
-			// every open buffer so later writes do not resurrect old content
+			// every open buffer and flush so read-only readers cannot observe
+			// stale content (even if close(2) already ran and Release is pending).
 			for _, h := range hs {
 				if e := h.Truncate(size); e != 0 {
+					return e
+				}
+				if e := h.Flush(ctx); e != 0 {
 					return e
 				}
 			}
@@ -435,6 +439,10 @@ func (h *writeHandle) Truncate(size uint64) syscall.Errno {
 func (h *writeHandle) Flush(ctx context.Context) syscall.Errno {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	return h.flushLocked(ctx)
+}
+
+func (h *writeHandle) flushLocked(ctx context.Context) syscall.Errno {
 	if !h.dirty {
 		return fs.OK
 	}
@@ -450,10 +458,13 @@ func (h *writeHandle) Flush(ctx context.Context) syscall.Errno {
 	return fs.OK
 }
 
-// Release discards the temp buffer.
+// Release flushes any remaining dirty data and discards the temp buffer.
 func (h *writeHandle) Release(ctx context.Context) syscall.Errno {
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	if h.dirty {
+		_ = h.flushLocked(ctx)
+	}
 	h.node.removeHandle(h)
 	name := h.tmp.Name()
 	h.tmp.Close()

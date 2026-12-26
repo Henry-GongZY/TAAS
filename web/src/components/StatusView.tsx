@@ -40,9 +40,9 @@ export function StatusView({ status }: StatusViewProps) {
 
       {status.demo && (
         <Alert severity="info" variant="outlined" sx={{ borderRadius: 3 }}>
-          当前运行在<strong>演示模式</strong>（内存 Mock 存储）。正式使用时请设置{' '}
-          <code>TAAS_TG_TOKEN</code> 与 <code>TAAS_TG_CHAT_ID</code> 并运行{' '}
-          <code>taas serve</code>。
+          当前运行在<strong>演示模式</strong>（内存 Mock 存储）。正式使用时可配置 Bot API（
+          <code>TAAS_TG_TOKEN</code> 与 <code>TAAS_TG_CHAT_ID</code>）或 MTProto 会话（
+          <code>TAAS_TG_SESSION</code>）并运行 <code>taas serve</code>。
         </Alert>
       )}
 
@@ -80,6 +80,32 @@ export function StatusView({ status }: StatusViewProps) {
           客户端加密配置
         </Typography>
         <Stack spacing={2}>
+          <Stack direction="row" justifyContent="space-between" alignItems="center">
+            <Box>
+              <Typography variant="body2" fontWeight={600}>
+                当前存储后端
+              </Typography>
+              <Typography variant="caption" color="text.secondary">
+                {status.chatId ? `目标会话：${status.chatId}` : '未指定目标会话'}
+              </Typography>
+            </Box>
+            <Chip
+              label={
+                status.backend === 'mtproto'
+                  ? 'MTProto (.session)'
+                  : status.backend === 'bot-api'
+                    ? 'Bot API'
+                    : status.demo
+                      ? 'Demo (内存)'
+                      : status.backend || '未知'
+              }
+              color={status.backend === 'mtproto' ? 'primary' : status.demo ? 'default' : 'info'}
+              variant="outlined"
+            />
+          </Stack>
+
+          <Divider />
+
           <Stack direction="row" justifyContent="space-between" alignItems="center">
             <Box>
               <Typography variant="body2" fontWeight={600}>
@@ -124,7 +150,9 @@ export function StatusView({ status }: StatusViewProps) {
                 单分片上限
               </Typography>
               <Typography variant="caption" color="text.secondary">
-                标准 Telegram Bot API 下载上限为 20 MB，默认设为 19 MB 留出余量
+                {status.backend === 'mtproto'
+                  ? 'MTProto 用户账号支持大文件分片（普通账号 2 GB，默认 19 MB 以提升并发与稳定性）'
+                  : '标准 Telegram Bot API 下载上限为 20 MB，默认设为 19 MB 留出余量'}
               </Typography>
             </Box>
             <Typography variant="body2" fontWeight={600}>
@@ -151,7 +179,11 @@ export function StatusView({ status }: StatusViewProps) {
             lineHeight: 1.7,
           }}
         >
-          {`# 生成本地加密密钥（请妥善备份）
+          {`# 验证 MTProto 登录状态与查看可用群组/频道 ID
+taas whoami
+taas chats
+
+# 生成本地加密密钥（请妥善备份）
 taas keygen
 
 # 挂载为本地读写目录（需要 fuse3）
