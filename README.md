@@ -13,6 +13,7 @@
   <img src="https://img.shields.io/badge/Go-1.26-00ADD8?logo=go&logoColor=white" alt="Go 1.26" />
   <img src="https://img.shields.io/badge/Web_UI-React_19_+_MUI_v7-1976D2?logo=react&logoColor=white" alt="React 19 + MUI v7" />
   <img src="https://img.shields.io/badge/Encryption-AES--256--GCM-2E7D32" alt="AES-256-GCM" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MITNC--1.1-F57C00" alt="License: MITNC-1.1" /></a>
 </p>
 
 ---
@@ -159,3 +160,7 @@ cd web && npm run typecheck && npm run build
 ```
 
 > Work happens on `dev/*` branches. CI (`gofmt`, `go mod tidy`, `go vet`, build, `-race` tests with FUSE, and frontend typecheck/build) must pass before merging to `main`.
+
+## License
+
+This project is licensed under the **MIT + No Capture License (MITNC-1.1)** (`SPDX-License-Identifier: LicenseRef-MITNC-1.1`, Source-Available License). See [LICENSE](LICENSE) for full terms.
