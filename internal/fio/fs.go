@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
@@ -20,6 +21,8 @@ type ChunkInfo struct {
 
 // FileInfo represents a file or directory's metadata.
 type FileInfo struct {
+	// Renames copy FileInfo but retain the same readers for these chunks.
+	readers  *sync.WaitGroup
 	Name     string      `json:"name"`
 	Path     string      `json:"path"`
 	IsDir    bool        `json:"isDir"`

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -53,6 +54,10 @@ func (c *FileController) saveIndexLocked(path string) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
@@ -62,6 +67,8 @@ func (c *FileController) saveIndexLocked(path string) error {
 // LoadIndex replaces the in-memory index with the one stored at path.
 // A missing file is treated as an empty index.
 func (c *FileController) LoadIndex(path string) error {
+	c.persistMu.Lock()
+	defer c.persistMu.Unlock()
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil
@@ -74,10 +81,41 @@ func (c *FileController) LoadIndex(path string) error {
 		return fmt.Errorf("parse index %s: %w", path, err)
 	}
 	if idx.Files == nil {
-		idx.Files = make(map[string]*FileInfo)
+		return fmt.Errorf("missing files map in index %s", path)
+	}
+	// Reject inconsistent metadata before replacing a working index. In
+	// particular, a missing chunk would otherwise stall streaming readers.
+	for name, fi := range idx.Files {
+		if fi == nil || name == "" || name != cleanName(name) || fi.Name != name || fi.Size < 0 || fi.IsDir {
+			return fmt.Errorf("invalid file entry %q", name)
+		}
+		for parent := parentOf(name); parent != ""; parent = parentOf(parent) {
+			if idx.Files[parent] != nil {
+				return fmt.Errorf("file ancestor of %q", name)
+			}
+		}
+		remaining := fi.Size
+		for _, ch := range fi.Chunks {
+			if ch.Size <= 0 || ch.Size > remaining {
+				return fmt.Errorf("invalid chunk size for %q", name)
+			}
+			remaining -= ch.Size
+		}
+		if remaining != 0 {
+			return fmt.Errorf("incomplete chunks for %q", name)
+		}
+		fi.readers = new(sync.WaitGroup)
 	}
 	dirs := make(map[string]struct{}, len(idx.Dirs))
 	for _, d := range idx.Dirs {
+		if d == "" || d != cleanName(d) || idx.Files[d] != nil {
+			return fmt.Errorf("invalid directory %q", d)
+		}
+		for parent := parentOf(d); parent != ""; parent = parentOf(parent) {
+			if idx.Files[parent] != nil {
+				return fmt.Errorf("file ancestor of %q", d)
+			}
+		}
 		dirs[d] = struct{}{}
 	}
 	c.mu.Lock()

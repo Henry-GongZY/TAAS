@@ -275,3 +275,22 @@ func TestFuseWithEncryptionStoresOnlyCiphertext(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateAndRenameNoReplace(t *testing.T) {
+	c := NewFileController(4, newFlaky())
+	put(t, c, "existing", "stay")
+	put(t, c, "source", "other")
+	if _, _, err := c.createIfAbsent("existing", true); err != ErrExists {
+		t.Fatal(err)
+	}
+	if err := c.rename("source", "existing", true); err != ErrExists {
+		t.Fatal(err)
+	}
+	fi, created, err := c.createIfAbsent("existing", false)
+	if err != nil || created || fi.Size != 4 {
+		t.Fatalf("existing file truncated: %+v %v", fi, err)
+	}
+	if _, created, err = c.createIfAbsent("new", true); err != nil || !created {
+		t.Fatalf("new file: %v", err)
+	}
+}

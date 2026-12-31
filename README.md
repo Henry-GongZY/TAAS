@@ -116,6 +116,8 @@ For frontend development with hot reload, run `taas serve --demo` alongside `npm
 > [!IMPORTANT]
 > The local index (`~/.taas/index.json`, override with `--index`) maps logical file names to remote Telegram chunks. **Back it up**: without it, chunks stored on Telegram cannot be reassembled into files.
 
+Use one TAAS process per index. Commands, mounts and the web server hold an exclusive OS lock on a sibling `.lock` file until close. Stop the server or unmount before running a separate CLI command against that index. The empty lock file can remain after exit. Do not remove it while TAAS is running. Use a local filesystem with working file locks and atomic rename.
+
 ## Client-Side Encryption
 
 Encryption is optional and **off by default**. When enabled, every newly uploaded chunk is encrypted locally with AES-256-GCM before leaving your machine.

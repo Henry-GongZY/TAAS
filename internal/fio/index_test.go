@@ -97,3 +97,16 @@ func TestListSorted(t *testing.T) {
 		t.Fatalf("list = %+v", l)
 	}
 }
+
+func TestInvalidIndexKeepsLiveState(t *testing.T) {
+	c := NewFileController(4, newFlaky())
+	put(t, c, "original", "abc")
+	for _, entry := range []string{"null", `{"name":"x","size":4}`, `{"name":"x","size":1,"chunks":[{"size":2}]}`, `{"name":"x","size":-1}`} {
+		if err := c.LoadIndex(writeTmp(t, `{"files":{"x":`+entry+`}}`)); err == nil {
+			t.Errorf("accepted %s", entry)
+		}
+		if _, err := c.Stat("original"); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

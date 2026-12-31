@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Henry-GongZY/TAAS/internal/fio/storage"
 )
@@ -337,5 +338,89 @@ func TestFailedIndexSavePreservesFiles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReaderSurvivesRenameAndReplacement(t *testing.T) {
+	c := NewFileController(4, newFlaky())
+	put(t, c, "x", "abcdefgh")
+	fi, release, err := c.BeginRead("x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	if err := c.Rename("x", "y"); err != nil {
+		release()
+		t.Fatal(err)
+	}
+	go func() {
+		_, err := c.UploadReader(context.Background(), "y", strings.NewReader("new"), fi.ModTime)
+		done <- err
+	}()
+	defer func() {
+		release()
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Error(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Error("cleanup blocked")
+		}
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		next, err := c.Stat("y")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if next.Size == 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("replacement blocked index")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	buf := make([]byte, 8)
+	if _, err := c.ReadAt(context.Background(), fi, buf, 0); err != nil || string(buf) != "abcdefgh" {
+		t.Fatalf("pinned read: %q %v", buf, err)
+	}
+}
+
+func TestDownloadPreservesSiblingAndCancelledDestination(t *testing.T) {
+	c := NewFileController(4, newFlaky())
+	put(t, c, "x", "payload")
+	dest := writeTmp(t, "old")
+	if err := os.WriteFile(dest+".part", []byte("other"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.DownloadFile(ctx, "x", dest); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dest); string(b) != "old" {
+		t.Fatal("cancel overwrote destination")
+	}
+	if err := c.DownloadFile(context.Background(), "x", dest); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(dest + ".part"); string(b) != "other" {
+		t.Fatal("clobbered sibling")
+	}
+}
+
+func TestCancelledDeleteKeepsOriginal(t *testing.T) {
+	store := newFlaky()
+	c := NewFileController(4, store)
+	put(t, c, "x", "data")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := c.DeleteFile(ctx, "x"); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	if _, err := c.Stat("x"); err != nil || store.Len() != 1 {
+		t.Fatal("cancelled delete changed file")
 	}
 }

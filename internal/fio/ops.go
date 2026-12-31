@@ -167,16 +167,26 @@ func (c *FileController) Rmdir(name string) error {
 // stay where they are, so renaming is instant and costs no Telegram calls.
 // An existing file at the destination is replaced.
 func (c *FileController) Rename(oldName, newName string) error {
+	return c.rename(oldName, newName, false)
+}
+
+func (c *FileController) rename(oldName, newName string, noReplace bool) error {
 	from, to := cleanName(oldName), cleanName(newName)
 	if from == "" || to == "" {
 		return ErrInvalidName
 	}
 	if from == to {
 		_, _, err := c.Kind(from)
+		if err == nil && noReplace {
+			return ErrExists
+		}
 		return err
 	}
 	var replaced *FileInfo
 	if err := c.updateIndex(func() error {
+		if noReplace && (c.fileDB[to] != nil || c.isDirLocked(to)) {
+			return ErrExists
+		}
 		for p := parentOf(to); p != ""; p = parentOf(p) {
 			if _, ok := c.fileDB[p]; ok {
 				return ErrNotDir
@@ -229,6 +239,7 @@ func (c *FileController) Rename(oldName, newName string) error {
 		return err
 	}
 	if replaced != nil {
+		replaced.readers.Wait()
 		c.rollback(replaced.Chunks)
 	}
 	return nil

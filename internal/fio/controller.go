@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -179,7 +180,7 @@ func (c *FileController) UploadReader(ctx context.Context, remoteName string, r 
 	if err != nil {
 		return nil, err
 	}
-	fi := &FileInfo{Name: name, Path: name, ModTime: modTime}
+	fi := &FileInfo{readers: new(sync.WaitGroup), Name: name, Path: name, ModTime: modTime}
 	for idx := 0; ; idx++ {
 		if err := ctx.Err(); err != nil {
 			c.rollback(fi.Chunks)
@@ -207,6 +208,9 @@ func (c *FileController) UploadReader(ctx context.Context, remoteName string, r 
 
 	var old *FileInfo
 	if err := c.updateIndex(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if err := c.checkWritableLocked(name); err != nil {
 			return err
 		}
@@ -218,6 +222,7 @@ func (c *FileController) UploadReader(ctx context.Context, remoteName string, r 
 		return nil, err
 	}
 	if old != nil {
+		old.readers.Wait()
 		c.rollback(old.Chunks)
 	}
 	return fi, nil
@@ -277,17 +282,32 @@ func (c *FileController) Stat(remoteName string) (*FileInfo, error) {
 	return fi, nil
 }
 
-// DownloadFile Download a whole file
+// BeginRead pins a version until release. Register under the index lock:
+// after replacement no new reader can join the retired version. Cleanup
+// waits outside the lock, so unrelated files remain accessible.
+func (c *FileController) BeginRead(name string) (*FileInfo, func(), error) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	fi := c.fileDB[cleanName(name)]
+	if fi == nil {
+		return nil, nil, ErrNotFound
+	}
+	fi.readers.Add(1)
+	return fi, fi.readers.Done, nil
+}
+
+// DownloadFile publishes a complete verified download by atomic rename.
 func (c *FileController) DownloadFile(ctx context.Context, fileName, savePath string) error {
-	fi, err := c.Stat(fileName)
+	fi, release, err := c.BeginRead(fileName)
 	if err != nil {
 		return fmt.Errorf("%s: %w", fileName, err)
 	}
-	tmp := savePath + ".part"
-	out, err := os.Create(tmp)
+	defer release()
+	out, err := os.CreateTemp(filepath.Dir(savePath), ".taas-download-*")
 	if err != nil {
 		return err
 	}
+	tmp := out.Name()
 	ok := false
 	defer func() {
 		out.Close()
@@ -307,6 +327,9 @@ func (c *FileController) DownloadFile(ctx context.Context, fileName, savePath st
 	if err := out.Close(); err != nil {
 		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := os.Rename(tmp, savePath); err != nil {
 		return err
 	}
@@ -320,6 +343,9 @@ func (c *FileController) DownloadFile(ctx context.Context, fileName, savePath st
 func (c *FileController) ReadAt(ctx context.Context, fi *FileInfo, p []byte, off int64) (int, error) {
 	if off < 0 {
 		return 0, errors.New("negative offset")
+	}
+	if len(p) == 0 {
+		return 0, nil
 	}
 	if off >= fi.Size {
 		return 0, io.EOF
@@ -343,6 +369,9 @@ func (c *FileController) ReadAt(ctx context.Context, fi *FileInfo, p []byte, off
 		}
 		start = end
 	}
+	if n < len(p) && int64(n) < fi.Size-off {
+		return n, io.ErrUnexpectedEOF
+	}
 	return n, nil
 }
 
@@ -351,6 +380,9 @@ func (c *FileController) DeleteFile(ctx context.Context, fileName string) error 
 	name := cleanName(fileName)
 	var fi *FileInfo
 	if err := c.updateIndex(func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		fi = c.fileDB[name]
 		if fi == nil {
 			if c.isDirLocked(name) {
@@ -365,6 +397,7 @@ func (c *FileController) DeleteFile(ctx context.Context, fileName string) error 
 		return err
 	}
 
+	fi.readers.Wait()
 	var firstErr error
 	for _, ch := range fi.Chunks {
 		c.cache.Remove(ch.Ref.ID)
@@ -377,6 +410,9 @@ func (c *FileController) DeleteFile(ctx context.Context, fileName string) error 
 
 // loadChunk returns verified chunk data, using the LRU cache when possible.
 func (c *FileController) loadChunk(ctx context.Context, ch ChunkInfo) ([]byte, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if data, ok := c.cache.Get(ch.Ref.ID); ok {
 		return data, nil
 	}

@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"mime"
 	"net/http"
 	"os"
@@ -252,11 +251,12 @@ func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	p := r.URL.Query().Get("path")
-	fi, err := s.ctrl.Stat(p)
+	fi, release, err := s.ctrl.BeginRead(p)
 	if err != nil {
 		writeError(w, err)
 		return
 	}
+	defer release()
 	base := path.Base(fi.Name)
 	ctype := mime.TypeByExtension(filepath.Ext(base))
 	if ctype == "" {
@@ -266,21 +266,26 @@ func (s *Server) handleDownload(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size, 10))
 	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": base}))
 
-	buf := make([]byte, 1<<20)
+	if r.Method == http.MethodHead || fi.Size == 0 {
+		return
+	}
+	buf := make([]byte, min(fi.Size, 1<<20))
 	for off := int64(0); off < fi.Size; {
 		n, rerr := s.ctrl.ReadAt(r.Context(), fi, buf, off)
-		if n > 0 {
-			if _, werr := w.Write(buf[:n]); werr != nil {
+		if rerr != nil || n == 0 {
+			if off == 0 {
+				w.Header().Del("Content-Length")
+				w.Header().Del("Content-Disposition")
+				writeJSON(w, http.StatusBadGateway, map[string]string{"error": "failed to read file data"})
 				return
 			}
-			off += int64(n)
+			// Headers are committed. Abort instead of completing a truncated download.
+			panic(http.ErrAbortHandler)
 		}
-		if rerr != nil {
-			if errors.Is(rerr, io.EOF) {
-				break
-			}
+		if _, werr := w.Write(buf[:n]); werr != nil {
 			return
 		}
+		off += int64(n)
 	}
 }
 

@@ -368,3 +368,20 @@ func TestLoadConfigFile(t *testing.T) {
 		t.Fatal("invalid json must be rejected")
 	}
 }
+
+func TestIndexLockLifecycle(t *testing.T) {
+	e := setup(t)
+	lock, err := lockIndex(e.base[1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.run(t, "put", e.write(t, "data", "abc")); err == nil || !strings.Contains(err.Error(), "cannot lock index") {
+		t.Errorf("concurrent access: %v", err)
+	}
+	lock.Close()
+	for i := 0; i < 2; i++ {
+		if _, err := e.run(t, "put", filepath.Join(e.dir, "data")); err != nil {
+			t.Fatal(err)
+		}
+	}
+}

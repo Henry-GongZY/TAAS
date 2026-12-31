@@ -159,3 +159,30 @@ func TestStaticSPAFallbackAndErrors(t *testing.T) {
 	}
 	res.Body.Close()
 }
+
+func TestDownloadBackendFailureAndHead(t *testing.T) {
+	store := storage.NewMockRemoteStorage()
+	c := fio.NewFileController(4, store)
+	s := New(c, Options{})
+	ctx := context.Background()
+	fi, err := c.UploadReader(ctx, "lost", strings.NewReader("abcdef"), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.DeleteChunk(ctx, fi.Chunks[0].Ref); err != nil {
+		t.Fatal(err)
+	}
+	for method, want := range map[string]int{"HEAD": 200, "GET": 502} {
+		rr := httptest.NewRecorder()
+		s.ServeHTTP(rr, httptest.NewRequest(method, "/api/files/download?path=lost", nil))
+		if rr.Code != want {
+			t.Errorf("%s: got %d", method, rr.Code)
+		}
+		if method == "GET" && rr.Header().Get("Content-Disposition") != "" {
+			t.Error("error offered as file")
+		}
+		if method == "HEAD" && (rr.Body.Len() != 0 || rr.Header().Get("Content-Length") != "6") {
+			t.Error("invalid HEAD")
+		}
+	}
+}

@@ -252,10 +252,11 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 	if wh, ok := f.(*writeHandle); ok {
 		return wh.Read(ctx, dest, off)
 	}
-	fi, err := n.ctrl.Stat(n.path())
+	fi, release, err := n.ctrl.BeginRead(n.path())
 	if err != nil {
 		return nil, errno(err)
 	}
+	defer release()
 	if off >= fi.Size || len(dest) == 0 {
 		return fuse.ReadResultData(nil), fs.OK
 	}
@@ -269,33 +270,43 @@ func (n *Node) Read(ctx context.Context, f fs.FileHandle, dest []byte, off int64
 // Create makes a new, empty file and returns a writable handle.
 func (n *Node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
 	full := joinPath(n.path(), name)
-	isDir, _, err := n.ctrl.Kind(full)
-	switch {
-	case err == nil && isDir:
-		return nil, nil, 0, syscall.EISDIR
-	case err == nil && flags&syscall.O_EXCL != 0:
-		return nil, nil, 0, syscall.EEXIST
-	case err != nil && !errors.Is(err, ErrNotFound):
-		return nil, nil, 0, errno(err)
-	}
-	// Publish an empty file right away (costs no Telegram call) so that the
-	// kernel can look it up and stat it before the first Flush.
-	fi, err := n.ctrl.UploadReader(ctx, full, emptyReader{}, time.Now())
+	fi, created, err := n.ctrl.createIfAbsent(full, flags&syscall.O_EXCL != 0)
 	if err != nil {
 		return nil, nil, 0, errno(err)
 	}
 	ch := n.child(ctx, name, false)
-	wh, e := newWriteHandle(ctx, ch.Operations().(*Node), false)
+	wh, e := newWriteHandle(ctx, ch.Operations().(*Node), !created && flags&syscall.O_TRUNC == 0)
 	if e != 0 {
 		return nil, nil, 0, e
+	}
+	if !created && flags&syscall.O_TRUNC != 0 {
+		wh.dirty = true
 	}
 	fillFileAttr(fi, &out.Attr)
 	return ch, wh, fuse.FOPEN_DIRECT_IO, fs.OK
 }
 
-type emptyReader struct{}
-
-func (emptyReader) Read([]byte) (int, error) { return 0, io.EOF }
+// Serialize existence checks with publication. A concurrent creator must
+// never cause an existing file to be replaced by an empty placeholder.
+func (c *FileController) createIfAbsent(name string, exclusive bool) (fi *FileInfo, created bool, err error) {
+	err = c.updateIndex(func() error {
+		if err := c.checkWritableLocked(name); err != nil {
+			return err
+		}
+		fi = c.fileDB[name]
+		if fi != nil {
+			if exclusive {
+				return ErrExists
+			}
+			return nil
+		}
+		fi = &FileInfo{Name: name, Path: name, ModTime: time.Now(), readers: new(sync.WaitGroup)}
+		c.fileDB[name] = fi
+		created = true
+		return nil
+	})
+	return
+}
 
 // Mkdir creates a directory.
 func (n *Node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
@@ -322,15 +333,10 @@ func (n *Node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !ok {
 		return syscall.EINVAL
 	}
-	if flags&1 != 0 { // RENAME_NOREPLACE
-		if _, _, err := n.ctrl.Kind(joinPath(np.path(), newName)); err == nil {
-			return syscall.EEXIST
-		}
-	}
 	if flags&2 != 0 { // RENAME_EXCHANGE
 		return syscall.ENOTSUP
 	}
-	return errno(n.ctrl.Rename(joinPath(n.path(), name), joinPath(np.path(), newName)))
+	return errno(n.ctrl.rename(joinPath(n.path(), name), joinPath(np.path(), newName), flags&1 != 0))
 }
 
 // writeHandle buffers writes in a local temp file; the data is uploaded as
@@ -359,12 +365,13 @@ func newWriteHandle(ctx context.Context, n *Node, preload bool) (*writeHandle, s
 	wh := &writeHandle{node: n, tmp: tmp}
 	n.addHandle(wh)
 	if preload {
-		fi, err := n.ctrl.Stat(n.path())
+		fi, release, err := n.ctrl.BeginRead(n.path())
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			wh.Release(ctx)
 			return nil, errno(err)
 		}
 		if err == nil {
+			defer release()
 			buf := make([]byte, 1<<20)
 			for off := int64(0); off < fi.Size; {
 				cnt, rerr := n.ctrl.ReadAt(ctx, fi, buf, off)

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Box,
@@ -52,6 +52,16 @@ export function App() {
 
   const [section, setSection] = useState<NavSection>('files');
   const [currentDir, setCurrentDir] = useState('');
+  const activeDir = useRef('');
+  const listRequest = useRef(0);
+  const detailRequest = useRef(0);
+  const navigate = (dir: string) => {
+    if (activeDir.current === dir) return;
+    activeDir.current = dir;
+    ++listRequest.current;
+    setEntries([]);
+    setCurrentDir(dir);
+  };
   const [entries, setEntries] = useState<FileEntry[]>([]);
   const [status, setStatus] = useState<StatusResponse | null>(null);
   const [loading, setLoading] = useState(true);
@@ -80,15 +90,20 @@ export function App() {
   }, []);
 
   const refresh = useCallback(async (dir = currentDir) => {
+    // A completed upload may still reference a previously visited directory.
+    if (dir !== activeDir.current) return;
+    const request = ++listRequest.current;
     setLoading(true);
     try {
       const [statusRes, listRes] = await Promise.all([api.getStatus(), api.listFiles(dir)]);
+      if (request !== listRequest.current) return;
       setStatus(statusRes);
       setEntries(listRes.entries);
     } catch (err) {
+      if (request !== listRequest.current) return;
       notify(err instanceof Error ? err.message : '加载失败', 'error');
     } finally {
-      setLoading(false);
+      if (request === listRequest.current) setLoading(false);
     }
   }, [currentDir, notify]);
 
@@ -145,17 +160,18 @@ export function App() {
   }, [currentDir]);
 
   const handleInspect = async (entry: FileEntry) => {
+    const request = ++detailRequest.current;
     setDetailOpen(true);
     setDetailLoading(true);
     setDetailError(null);
     setDetailInfo(null);
     try {
       const info = await api.getFileInfo(entry.path);
-      setDetailInfo(info);
+      if (request === detailRequest.current) setDetailInfo(info);
     } catch (err) {
-      setDetailError(err instanceof Error ? err.message : '无法读取分片信息');
+      if (request === detailRequest.current) setDetailError(err instanceof Error ? err.message : '无法读取分片信息');
     } finally {
-      setDetailLoading(false);
+      if (request === detailRequest.current) setDetailLoading(false);
     }
   };
 
@@ -175,10 +191,11 @@ export function App() {
         await api.uploadFile(currentDir, file, (pct) => onProgress(file.name, pct));
       }
       notify(`已上传 ${files.length} 个文件`);
-      await refresh(currentDir);
     } catch (err) {
       notify(err instanceof Error ? err.message : '上传失败', 'error');
       throw err;
+    } finally {
+      await refresh(currentDir);
     }
   };
 
@@ -235,9 +252,10 @@ export function App() {
         await api.uploadFile(currentDir, f);
       }
       notify(`已上传 ${files.length} 个文件`);
-      await refresh(currentDir);
     } catch (err) {
       notify(err instanceof Error ? err.message : '上传失败', 'error');
+    } finally {
+      await refresh(currentDir);
     }
   };
 
@@ -333,7 +351,7 @@ export function App() {
                         component="button"
                         underline="hover"
                         color={breadcrumbs.length === 0 ? 'text.primary' : 'text.secondary'}
-                        onClick={() => setCurrentDir('')}
+                        onClick={() => navigate('')}
                         sx={{ fontWeight: 600, fontSize: 18 }}
                       >
                         {section === 'encrypted' ? '已加密文件' : '我的云端存储'}
@@ -354,7 +372,7 @@ export function App() {
                             component="button"
                             underline="hover"
                             color="text.secondary"
-                            onClick={() => setCurrentDir(crumb.path)}
+                            onClick={() => navigate(crumb.path)}
                             sx={{ fontWeight: 500, fontSize: 16 }}
                           >
                             {crumb.label}
@@ -419,7 +437,7 @@ export function App() {
                         sortField={sortField}
                         sortDir={sortDir}
                         onSort={handleSort}
-                        onOpenEntry={(entry) => setCurrentDir(entry.path)}
+                        onOpenEntry={(entry) => navigate(entry.path)}
                         onInspect={(entry) => void handleInspect(entry)}
                         onDownload={(entry) => handleDownload(entry.path)}
                         onRename={(entry) => setRenameTarget(entry)}

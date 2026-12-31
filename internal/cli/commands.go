@@ -75,20 +75,29 @@ func controllerWithMeta() (*fio.FileController, cryptoSettings, error) {
 	if err != nil {
 		return nil, cryptoSettings{}, err
 	}
+	lock, err := lockIndex(indexPath)
+	if err != nil {
+		return nil, cryptoSettings{}, err
+	}
 	inner, err := newStorage()
 	if err != nil {
+		lock.Close()
 		return nil, cryptoSettings{}, err
 	}
 	// Always wrap: even with encryption off, previously encrypted chunks must
 	// produce a clear "key required" error instead of garbage.
-	st, err := storage.NewEncryptedStorage(inner, cs.Key, cs.Encrypt)
+	backend := &lockedStorage{RemoteStorage: inner, lock: lock}
+	st, err := storage.NewEncryptedStorage(backend, cs.Key, cs.Encrypt)
 	if err != nil {
+		_ = backend.Close()
 		return nil, cryptoSettings{}, err
 	}
 	c := fio.NewFileController(chunkSize, st)
 	if err := c.LoadIndex(indexPath); err != nil {
+		_ = c.Close()
 		return nil, cryptoSettings{}, err
 	}
+	c.SetIndexPath(indexPath)
 	return c, cs, nil
 }
 
@@ -148,9 +157,6 @@ func init() {
 			if err != nil {
 				return err
 			}
-			if err := c.SaveIndex(indexPath); err != nil {
-				return err
-			}
 			note := ""
 			if len(fi.Chunks) > 0 && fi.Chunks[0].Ref.Enc != "" {
 				note = ", encrypted"
@@ -201,12 +207,7 @@ func init() {
 				return err
 			}
 			defer c.Close()
-			delErr := c.DeleteFile(cmd.Context(), args[0])
-			// persist even on partial failure: the entry is already gone from the index
-			if err := c.SaveIndex(indexPath); err != nil {
-				return err
-			}
-			return delErr
+			return c.DeleteFile(cmd.Context(), args[0])
 		},
 	}
 
@@ -220,7 +221,6 @@ func init() {
 				return err
 			}
 			defer c.Close()
-			c.SetIndexPath(indexPath) // persist every change made through the mount
 			return fio.Mount(args[0], c, debugFuse)
 		},
 	}
@@ -244,7 +244,6 @@ func init() {
 				if err != nil {
 					return err
 				}
-				c.SetIndexPath(indexPath)
 				backend := "bot-api"
 				chatID := strings.TrimSpace(getenv("TAAS_TG_CHAT_ID"))
 				if strings.TrimSpace(getenv("TAAS_TG_SESSION")) != "" || strings.EqualFold(strings.TrimSpace(getenv("TAAS_TG_BACKEND")), "mtproto") {
