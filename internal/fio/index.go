@@ -22,18 +22,18 @@ type indexFile struct {
 func (c *FileController) SaveIndex(path string) error {
 	c.persistMu.Lock()
 	defer c.persistMu.Unlock()
+	c.mu.RLock()
+	defer c.mu.RUnlock()
 	return c.saveIndexLocked(path)
 }
 
 func (c *FileController) saveIndexLocked(path string) error {
-	c.mu.RLock()
 	idx := indexFile{Files: c.fileDB}
 	for d := range c.dirs {
 		idx.Dirs = append(idx.Dirs, d)
 	}
 	sort.Strings(idx.Dirs)
 	data, err := json.MarshalIndent(idx, "", "  ")
-	c.mu.RUnlock()
 	if err != nil {
 		return err
 	}

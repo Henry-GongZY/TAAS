@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path"
 	"strings"
@@ -106,15 +107,25 @@ func (c *FileController) Close() error {
 	return nil
 }
 
-// persist saves the index if auto-saving is enabled. Holding persistMu while
-// snapshotting guarantees the last writer always saves the newest state.
-func (c *FileController) persist() error {
+// updateIndex publishes a mutation only after auto-save succeeds. Entries are
+// immutable, so shallow map copies suffice. Mutators validate before writing
+// and must not call remote storage while the index is locked.
+func (c *FileController) updateIndex(change func() error) error {
 	c.persistMu.Lock()
 	defer c.persistMu.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if c.indexPath == "" {
-		return nil
+		return change()
+	}
+	files, dirs := c.fileDB, c.dirs
+	c.fileDB, c.dirs = maps.Clone(files), maps.Clone(dirs)
+	if err := change(); err != nil {
+		c.fileDB, c.dirs = files, dirs
+		return err
 	}
 	if err := c.saveIndexLocked(c.indexPath); err != nil {
+		c.fileDB, c.dirs = files, dirs
 		return fmt.Errorf("save index: %w", err)
 	}
 	return nil
@@ -194,20 +205,20 @@ func (c *FileController) UploadReader(ctx context.Context, remoteName string, r 
 		}
 	}
 
-	c.mu.Lock()
-	if err := c.checkWritableLocked(name); err != nil { // state may have changed during the upload
-		c.mu.Unlock()
+	var old *FileInfo
+	if err := c.updateIndex(func() error {
+		if err := c.checkWritableLocked(name); err != nil {
+			return err
+		}
+		old = c.fileDB[name]
+		c.fileDB[name] = fi
+		return nil
+	}); err != nil {
 		c.rollback(fi.Chunks)
 		return nil, err
 	}
-	old := c.fileDB[name]
-	c.fileDB[name] = fi
-	c.mu.Unlock()
-	if old != nil { // overwrite: drop the previous version's chunks
+	if old != nil {
 		c.rollback(old.Chunks)
-	}
-	if err := c.persist(); err != nil {
-		return fi, err
 	}
 	return fi, nil
 }
@@ -338,19 +349,21 @@ func (c *FileController) ReadAt(ctx context.Context, fi *FileInfo, p []byte, off
 // DeleteFile removes a file's chunks from remote storage and the index.
 func (c *FileController) DeleteFile(ctx context.Context, fileName string) error {
 	name := cleanName(fileName)
-	c.mu.Lock()
-	fi, ok := c.fileDB[name]
-	if !ok {
-		isDir := c.isDirLocked(name)
-		c.mu.Unlock()
-		if isDir {
-			return fmt.Errorf("%s: %w", fileName, ErrIsDir)
+	var fi *FileInfo
+	if err := c.updateIndex(func() error {
+		fi = c.fileDB[name]
+		if fi == nil {
+			if c.isDirLocked(name) {
+				return fmt.Errorf("%s: %w", fileName, ErrIsDir)
+			}
+			return fmt.Errorf("%s: %w", fileName, ErrNotFound)
 		}
-		return fmt.Errorf("%s: %w", fileName, ErrNotFound)
+		delete(c.fileDB, name)
+		c.keepParentLocked(name)
+		return nil
+	}); err != nil {
+		return err
 	}
-	delete(c.fileDB, name)
-	c.keepParentLocked(name)
-	c.mu.Unlock()
 
 	var firstErr error
 	for _, ch := range fi.Chunks {
@@ -358,10 +371,6 @@ func (c *FileController) DeleteFile(ctx context.Context, fileName string) error 
 		if err := c.remoteStorage.DeleteChunk(ctx, ch.Ref); err != nil && firstErr == nil {
 			firstErr = err
 		}
-	}
-	// persist even if a remote delete failed: the entry is already gone from the index
-	if err := c.persist(); err != nil && firstErr == nil {
-		firstErr = err
 	}
 	return firstErr
 }

@@ -158,6 +158,7 @@ func TestRenameErrors(t *testing.T) {
 		want     error
 	}{
 		{"ghost", "x", ErrNotFound},
+		{"ghost", "ghost", ErrNotFound},
 		{"d", "d/sub", ErrInvalidName}, // into itself
 		{"g", "d", ErrIsDir},           // file onto directory
 		{"d", "g", ErrNotDir},          // directory onto file

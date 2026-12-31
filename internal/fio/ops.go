@@ -127,20 +127,18 @@ func (c *FileController) Mkdir(name string) error {
 	if name == "" {
 		return ErrExists
 	}
-	c.mu.Lock()
-	for p := parentOf(name); p != ""; p = parentOf(p) {
-		if _, ok := c.fileDB[p]; ok {
-			c.mu.Unlock()
-			return ErrNotDir
+	return c.updateIndex(func() error {
+		for p := parentOf(name); p != ""; p = parentOf(p) {
+			if _, ok := c.fileDB[p]; ok {
+				return ErrNotDir
+			}
 		}
-	}
-	if _, ok := c.fileDB[name]; ok || c.isDirLocked(name) {
-		c.mu.Unlock()
-		return ErrExists
-	}
-	c.dirs[name] = struct{}{}
-	c.mu.Unlock()
-	return c.persist()
+		if _, ok := c.fileDB[name]; ok || c.isDirLocked(name) {
+			return ErrExists
+		}
+		c.dirs[name] = struct{}{}
+		return nil
+	})
 }
 
 // Rmdir removes an empty directory.
@@ -149,23 +147,20 @@ func (c *FileController) Rmdir(name string) error {
 	if name == "" {
 		return ErrInvalidName
 	}
-	c.mu.Lock()
-	if _, ok := c.fileDB[name]; ok {
-		c.mu.Unlock()
-		return ErrNotDir
-	}
-	if !c.isDirLocked(name) {
-		c.mu.Unlock()
-		return ErrNotFound
-	}
-	if c.hasChildrenLocked(name) {
-		c.mu.Unlock()
-		return ErrNotEmpty
-	}
-	delete(c.dirs, name)
-	c.keepParentLocked(name)
-	c.mu.Unlock()
-	return c.persist()
+	return c.updateIndex(func() error {
+		if _, ok := c.fileDB[name]; ok {
+			return ErrNotDir
+		}
+		if !c.isDirLocked(name) {
+			return ErrNotFound
+		}
+		if c.hasChildrenLocked(name) {
+			return ErrNotEmpty
+		}
+		delete(c.dirs, name)
+		c.keepParentLocked(name)
+		return nil
+	})
 }
 
 // Rename moves a file or a whole directory. Only the index changes: chunks
@@ -177,66 +172,64 @@ func (c *FileController) Rename(oldName, newName string) error {
 		return ErrInvalidName
 	}
 	if from == to {
-		return nil
-	}
-	c.mu.Lock()
-	for p := parentOf(to); p != ""; p = parentOf(p) {
-		if _, ok := c.fileDB[p]; ok {
-			c.mu.Unlock()
-			return ErrNotDir
-		}
+		_, _, err := c.Kind(from)
+		return err
 	}
 	var replaced *FileInfo
-	if fi, ok := c.fileDB[from]; ok {
-		if c.isDirLocked(to) {
-			c.mu.Unlock()
-			return ErrIsDir
-		}
-		replaced = c.fileDB[to]
-		nf := *fi // entries are immutable once published
-		nf.Name, nf.Path = to, to
-		delete(c.fileDB, from)
-		c.fileDB[to] = &nf
-		c.keepParentLocked(from)
-	} else if c.isDirLocked(from) {
-		if strings.HasPrefix(to, from+"/") {
-			c.mu.Unlock()
-			return ErrInvalidName // cannot move a directory into itself
-		}
-		if _, ok := c.fileDB[to]; ok {
-			c.mu.Unlock()
-			return ErrNotDir
-		}
-		if c.hasChildrenLocked(to) {
-			c.mu.Unlock()
-			return ErrNotEmpty
-		}
-		prefix := from + "/"
-		for n, fi := range c.fileDB {
-			if strings.HasPrefix(n, prefix) {
-				nn := to + "/" + n[len(prefix):]
-				nf := *fi
-				nf.Name, nf.Path = nn, nn
-				delete(c.fileDB, n)
-				c.fileDB[nn] = &nf
+	if err := c.updateIndex(func() error {
+		for p := parentOf(to); p != ""; p = parentOf(p) {
+			if _, ok := c.fileDB[p]; ok {
+				return ErrNotDir
 			}
 		}
-		for d := range c.dirs {
-			if strings.HasPrefix(d, prefix) {
-				delete(c.dirs, d)
-				c.dirs[to+"/"+d[len(prefix):]] = struct{}{}
+		if fi, ok := c.fileDB[from]; ok {
+			if c.isDirLocked(to) {
+				return ErrIsDir
 			}
+			replaced = c.fileDB[to]
+			nf := *fi // entries are immutable once published
+			nf.Name, nf.Path = to, to
+			delete(c.fileDB, from)
+			c.fileDB[to] = &nf
+			c.keepParentLocked(from)
+		} else if c.isDirLocked(from) {
+			if strings.HasPrefix(to, from+"/") {
+				return ErrInvalidName // cannot move a directory into itself
+			}
+			if _, ok := c.fileDB[to]; ok {
+				return ErrNotDir
+			}
+			if c.hasChildrenLocked(to) {
+				return ErrNotEmpty
+			}
+			prefix := from + "/"
+			for n, fi := range c.fileDB {
+				if strings.HasPrefix(n, prefix) {
+					nn := to + "/" + n[len(prefix):]
+					nf := *fi
+					nf.Name, nf.Path = nn, nn
+					delete(c.fileDB, n)
+					c.fileDB[nn] = &nf
+				}
+			}
+			for d := range c.dirs {
+				if strings.HasPrefix(d, prefix) {
+					delete(c.dirs, d)
+					c.dirs[to+"/"+d[len(prefix):]] = struct{}{}
+				}
+			}
+			delete(c.dirs, from)
+			c.dirs[to] = struct{}{} // keep the (possibly empty) directory itself
+			c.keepParentLocked(from)
+		} else {
+			return ErrNotFound
 		}
-		delete(c.dirs, from)
-		c.dirs[to] = struct{}{} // keep the (possibly empty) directory itself
-		c.keepParentLocked(from)
-	} else {
-		c.mu.Unlock()
-		return ErrNotFound
+		return nil
+	}); err != nil {
+		return err
 	}
-	c.mu.Unlock()
 	if replaced != nil {
 		c.rollback(replaced.Chunks)
 	}
-	return c.persist()
+	return nil
 }

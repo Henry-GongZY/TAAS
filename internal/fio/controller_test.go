@@ -281,3 +281,61 @@ func TestLargeMultiChunkIntegrity(t *testing.T) {
 		t.Fatal("content mismatch after sequential ReadAt")
 	}
 }
+
+func TestFailedIndexSavePreservesFiles(t *testing.T) {
+	for _, op := range []string{"overwrite", "delete", "replace", "move-dir", "mkdir", "rmdir"} {
+		t.Run(op, func(t *testing.T) {
+			ctx := context.Background()
+			store := newFlaky()
+			c := NewFileController(4, store)
+			put(t, c, "a/file", "original")
+			put(t, c, "b", "target")
+			if err := c.Mkdir("empty"); err != nil {
+				t.Fatal(err)
+			}
+			index := filepath.Join(t.TempDir(), "index.json")
+			if err := c.SaveIndex(index); err != nil {
+				t.Fatal(err)
+			}
+			// A regular file cannot serve as the index's parent directory.
+			c.SetIndexPath(filepath.Join(index, "invalid"))
+			var err error
+			switch op {
+			case "overwrite":
+				_, err = c.UploadFile(ctx, writeTmp(t, "changed"), "a/file")
+			case "delete":
+				err = c.DeleteFile(ctx, "a/file")
+			case "replace":
+				err = c.Rename("a/file", "b")
+			case "move-dir":
+				err = c.Rename("a", "moved")
+			case "mkdir":
+				err = c.Mkdir("new")
+			case "rmdir":
+				err = c.Rmdir("empty")
+			}
+			if err == nil {
+				t.Fatal("expected index write error")
+			}
+			reopened := NewFileController(4, store)
+			if err := reopened.LoadIndex(index); err != nil {
+				t.Fatal(err)
+			}
+			for _, db := range []*FileController{reopened, c} {
+				if !db.isDirLocked("empty") || db.isDirLocked("new") || db.isDirLocked("moved") {
+					t.Error("directory changes survived failed save")
+				}
+				for name, want := range map[string]string{"a/file": "original", "b": "target"} {
+					dest := filepath.Join(t.TempDir(), "out")
+					if err := db.DownloadFile(ctx, name, dest); err != nil {
+						t.Error(err)
+						continue
+					}
+					if got, err := os.ReadFile(dest); err != nil || string(got) != want {
+						t.Errorf("%s: got %q, %v", name, got, err)
+					}
+				}
+			}
+		})
+	}
+}
